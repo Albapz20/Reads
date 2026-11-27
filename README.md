@@ -13,6 +13,7 @@ Guarda tus libros, organiza tu estantería, mira tus estadísticas y descubre qu
 - [Instalación como app](#-instalación-como-app)
 - [Tecnologías](#%EF%B8%8F-tecnologías)
 - [Autora](#-autora)
+- Licencia(#-licencia)
 
 ---
 ##  Funcionalidades
@@ -82,3 +83,8 @@ Reads es una **Progressive Web App** y también tiene versión **APK** para Andr
 [![Email](https://img.shields.io/badge/Email-albaperezd20@gmail.com-EA4335?style=flat-square&logo=gmail&logoColor=white)](mailto:albaperezd20@gmail.com)
 
 ---
+Licencia
+
+© 2026 Alba Pérez Durán. Todos los derechos reservados.
+
+El código es visible como muestra de mi trabajo, pero no puede copiarse, modificarse, distribuirse ni usarse con fines comerciales sin mi permiso por escrito.
