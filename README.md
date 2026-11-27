@@ -12,7 +12,6 @@ Guarda tus libros, organiza tu estantería, mira tus estadísticas y descubre qu
 - [Funcionalidades](#-funcionalidades)
 - [Instalación como app](#-instalación-como-app)
 - [Tecnologías](#%EF%B8%8F-tecnologías)
-- [Ejecutar en local](#-ejecutar-en-local)
 - [Autora](#-autora)
 
 ---
