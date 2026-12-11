@@ -3,6 +3,7 @@ require_once "../src/Auth.php";
 require_once "../src/Database.php";
 require_once "../src/ListaService.php";
 require_once "../src/PaginasService.php";
+require_once "../src/NotasProgresoService.php";
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -33,6 +34,7 @@ function marcarFalloPaginas(int $id, bool $temporal = false): void {
 
 $db = new Database();
 $listaService = new ListaService();
+$notasService = new NotasProgresoService($db->pdo);
 $uid = (int)$usuario["id"];
 
 function cargarLibro(PDO $pdo, int $uid, int $id): ?array {
@@ -54,7 +56,7 @@ function datosLibro(array $l): array {
     ];
 }
 
-// Lanza todas las peticiones en paralelo. Devuelve [clave => ['http' => int, 'json' => array|null, 'error' => string]]
+// Lanza todas las peticiones en paralelo
 function peticionesParalelas(array $urls, int $timeout = 5): array {
     $mh = curl_multi_init();
     $handles = [];
@@ -67,8 +69,8 @@ function peticionesParalelas(array $urls, int $timeout = 5): array {
             CURLOPT_TIMEOUT        => $timeout,
             CURLOPT_SSL_VERIFYPEER => false,
             CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_IPRESOLVE      => CURL_IPRESOLVE_V4,          
-            CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,      
+            CURLOPT_IPRESOLVE      => CURL_IPRESOLVE_V4,
+            CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
             CURLOPT_ENCODING       => '',
             CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         ]);
@@ -100,11 +102,11 @@ function peticionesConReintento(array $urls, int $timeout = 5, int $reintentos =
     for ($i = 1; $i <= $reintentos; $i++) {
         $pendientes = [];
         foreach ($r as $k => $x) {
-            // Solo se reintenta lo que puede arreglarse en segundos 
+            // Solo se reintenta lo que puede arreglarse en segundos
             if ($x['http'] === 0 || $x['http'] >= 500) $pendientes[$k] = $urls[$k];
         }
         if (!$pendientes) break;
-        usleep(700000 * $i);   
+        usleep(700000 * $i);
         foreach (peticionesParalelas($pendientes, $timeout) as $k => $x) $r[$k] = $x;
     }
     return $r;
@@ -163,7 +165,7 @@ function isbnsDeVolumen(array $vi): array {
     return $salida;
 }
 
-// Devuelve las páginas totales (0 si no se encuentran)
+// Devuelve las páginas totales 
 function buscarPaginasTotales(array $libro, ?array &$log = null): int {
     $log = ['peticiones' => [], 'descartados' => [], 'candidatas' => [], 'isbn_extra' => [], 'resultado' => 0];
 
@@ -307,7 +309,7 @@ function buscarPaginasTotales(array $libro, ?array &$log = null): int {
         }
     }
 
-    // Si no hay páginas, se prueban los ISBN de ese mismo libro en Open Library 
+    // Si no hay páginas, se prueban los ISBN de ese mismo libro en Open Library
     if (!$candidatas && $isbnsExtra) {
         $lista = array_slice(array_keys($isbnsExtra), 0, 10);
         $log['isbn_extra'] = $lista;
@@ -335,8 +337,20 @@ function buscarPaginasTotales(array $libro, ?array &$log = null): int {
     return 0;
 }
 
-/*  GET: datos del libro o búsqueda de páginas  */
+/*  GET: notas, datos del libro o búsqueda de páginas  */
 if ($_SERVER["REQUEST_METHOD"] === "GET") {
+
+    // Notas de otros lectores 
+if (($_GET['accion'] ?? '') === 'notas') {
+    $refs = $_GET['libro_ref'] ?? [];
+    if (!is_array($refs)) $refs = [$refs];
+    $refs = array_values(array_filter(array_map('trim', array_map('strval', $refs))));
+    $tituloLibro = trim((string)($_GET['titulo'] ?? ''));
+
+    if (!$refs && $tituloLibro === '') responder(['ok' => false, 'error' => 'Falta el libro.'], 422);
+    responder(['ok' => true] + $notasService->visibles($uid, $refs, $tituloLibro));
+}
+
     $id = (int)($_GET["id"] ?? 0);
 
     if ($id <= 0 && !empty($_GET['titulo'])) {
@@ -362,7 +376,7 @@ if ($_SERVER["REQUEST_METHOD"] === "GET") {
 
     // Búsqueda de las páginas totales
     if (($_GET['accion'] ?? '') === 'buscar') {
-        $debug  = isset($_GET['debug']);         
+        $debug  = isset($_GET['debug']);
         $forzar = !empty($_GET['forzar']) || $debug;
         $log = null;
 
@@ -401,17 +415,27 @@ if (!hash_equals($csrfSesion, (string)($_POST['csrf'] ?? ''))) {
     responder(['ok' => false, 'error' => 'Petición no válida. Recarga la página e inténtalo de nuevo.'], 403);
 }
 
+// Borrar una nota propia 
+if (($_POST['accion'] ?? '') === 'borrar_nota') {
+    $ok = $notasService->borrar($uid, (int)($_POST['nota_id'] ?? 0));
+    responder(['ok' => $ok]);
+}
+
 $id = (int)($_POST["id"] ?? 0);
 $libro = cargarLibro($db->pdo, $uid, $id);
 if (!$libro) responder(['ok' => false, 'error' => 'Libro no encontrado.'], 404);
 
 $accion = $_POST["accion"] ?? 'guardar';
 
-// Marcar como terminado
+// Marcar como terminado 
 if ($accion === 'terminar') {
     $listaService->cambiarEstado($uid, $id, 'leido');
     $libro = cargarLibro($db->pdo, $uid, $id) ?: $libro;
-    responder(['ok' => true, 'terminado' => true] + datosLibro($libro));
+
+    $textoNota = trim((string)($_POST['nota'] ?? ''));
+    $notaGuardada = $textoNota !== '' && $notasService->crear($uid, $libro, $textoNota, !empty($_POST['spoiler']));
+
+    responder(['ok' => true, 'terminado' => true, 'nota_guardada' => (bool)$notaGuardada] + datosLibro($libro));
 }
 
 // Guardar progreso (por páginas o por porcentaje)
@@ -440,5 +464,13 @@ if ($modo === 'paginas') {
     }
 }
 
+// Se recarga el libro para que la nota lleve la posición ya actualizada
 $libro = cargarLibro($db->pdo, $uid, $id) ?: $libro;
-responder(['ok' => true] + datosLibro($libro));
+
+$notaGuardada = false;
+$textoNota = trim((string)($_POST['nota'] ?? ''));
+if ($textoNota !== '') {
+    $notaGuardada = (bool)$notasService->crear($uid, $libro, $textoNota, !empty($_POST['spoiler']));
+}
+
+responder(['ok' => true, 'nota_guardada' => $notaGuardada] + datosLibro($libro));

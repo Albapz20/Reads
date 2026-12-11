@@ -16,6 +16,12 @@ class Mailer
 
     public static function enviarVerificacion($email, $nombre, $token): bool
     {
+
+    if (strtolower(trim((string)$email)) === 'admin@admin.com') {
+    self::$ultimoError = 'Cuenta de administrador sin correo real.';
+    return false;
+}
+
         self::$ultimoError = '';
         $config = require __DIR__ . "/../config/config_mail.php";
 

@@ -6,6 +6,7 @@ require_once "../src/AjustesService.php";
 require_once "../src/Database.php";
 require_once "../src/ReviewService.php";
 require_once "../src/AvatarHelper.php";
+require_once "../src/ListasPersonalesService.php";
 
 $usuario = Auth::usuario();
 if (!$usuario) {
@@ -22,6 +23,72 @@ $tema = strtolower(trim($tema));
 $ajustes = $ajustesService->obtenerAjustes($usuario["id"]);
 
 $db = new Database();
+
+// Token que usa buscar_estado.php 
+if (empty($_SESSION['csrf_estado'])) {
+    $_SESSION['csrf_estado'] = bin2hex(random_bytes(16));
+}
+$csrfEstado = $_SESSION['csrf_estado'];
+
+$listasSvc  = new ListasPersonalesService($db->pdo);
+$listaMsg   = $_SESSION['lista_msg'] ?? null;
+$listaAbrir = (int)($_SESSION['lista_abrir'] ?? 0);   // para reabrir la lista tras guardar
+unset($_SESSION['lista_msg'], $_SESSION['lista_abrir']);
+
+if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["lista_accion"])) {
+    $msg = ['tipo' => 'error', 'texto' => 'No se pudo completar la acción.'];
+
+    if (!AvatarHelper::verificarToken((string)($_POST['csrf'] ?? ''))) {
+        $msg['texto'] = 'La sesión ha caducado. Recarga la página e inténtalo de nuevo.';
+    } else {
+        $uid       = (int)$usuario["id"];
+        $listaId   = (int)($_POST['lista_id'] ?? 0);
+        $lecturaId = (int)($_POST['lectura_id'] ?? 0);
+        $nombre    = (string)($_POST['nombre'] ?? '');
+        $desc      = (string)($_POST['descripcion'] ?? '');
+        $publica   = isset($_POST['publica']);
+        $accion    = (string)$_POST['lista_accion'];
+        $ok = false; $okTexto = '';
+
+        switch ($accion) {
+            case 'crear':
+                $nuevaId = $listasSvc->crear($uid, $nombre, $desc, $publica);
+                $ok = $nuevaId > 0; $okTexto = 'Lista creada. ¡Ya puedes añadirle libros!';
+                if ($ok) $_SESSION['lista_abrir'] = $nuevaId;
+                else $msg['texto'] = 'Pon un nombre a la lista (máximo 50 listas).';
+                break;
+            case 'editar':
+                $ok = $listasSvc->actualizar($uid, $listaId, $nombre, $desc, $publica); $okTexto = 'Lista actualizada.';
+                break;
+            case 'eliminar':
+                $ok = $listasSvc->eliminar($uid, $listaId); $okTexto = 'Lista eliminada.';
+                break;
+            case 'anadir':
+                $ok = $listasSvc->anadirLibro($uid, $listaId, $lecturaId); $okTexto = 'Libro añadido a la lista.';
+                break;
+            case 'anadir_por_libro':
+    $ext = trim((string)($_POST['ext_id'] ?? ''));
+    $tit = trim((string)($_POST['titulo'] ?? ''));
+    $stEx = $db->pdo->prepare("SELECT id FROM listas_lectura WHERE usuario_id = ? AND (libro_id = ? OR titulo = ?) LIMIT 1");
+    $stEx->execute([$uid, $ext, $tit]);
+    $lecturaId = (int)$stEx->fetchColumn();
+    if ($lecturaId) $ok = $listasSvc->anadirLibro($uid, $listaId, $lecturaId);
+    $okTexto = 'Libro añadido a la lista.';
+    break;
+            case 'quitar':
+                $ok = $listasSvc->quitarLibro($uid, $listaId, $lecturaId); $okTexto = 'Libro quitado de la lista.';
+                break;
+        }
+        if ($ok) {
+            $msg = ['tipo' => 'ok', 'texto' => $okTexto];
+            if (in_array($accion, ['editar', 'anadir', 'anadir_por_libro', 'quitar'], true)) $_SESSION['lista_abrir'] = $listaId;
+        }
+    }
+
+    $_SESSION['lista_msg'] = $msg;
+    header("Location: perfil.php");
+    exit;
+}
 
 // Imagen de perfil: subir una foto, elegir un icono o volver a la inicial
 $avatarMsg = $_SESSION['avatar_msg'] ?? null;
@@ -74,8 +141,7 @@ $csrfAvatar   = AvatarHelper::token();
 $gradienteBanda = AvatarHelper::gradienteTema($tema);
 
 // Guardar valoraciones desde el perfil: se escribe en listas_lectura Y en puntuaciones
-// (libro.php y la biblioteca leen de puntuaciones, así que ambas deben quedar iguales)
-// Nota: la columna "tension" ahora representa "Terror"
+
 if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["guardar_valoraciones"])) {
     $idLista = (int)($_POST["libro_id"] ?? 0);
 
@@ -94,7 +160,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["guardar_valoraciones"
         $ten  = $limitar($_POST["tension"]      ?? 0);   // ahora es "terror"
         $ori  = $limitar($_POST["originalidad"] ?? 0);
 
-        // 1) listas_lectura (amor = romance)
+        // 1) listas_lectura 
         try {
             $db->pdo->prepare("UPDATE listas_lectura SET estrellas = ?, spicy = ?, amor = ?, plot_twist = ?, lagrimas = ?
                                WHERE id = ? AND usuario_id = ?")
@@ -141,7 +207,7 @@ try {
     }
 } catch (Throwable $e) {}
 
-// Completa cada libro con sus puntuaciones (si la tabla puntuaciones tiene valor, manda sobre listas_lectura)
+// Completa cada libro con sus puntuaciones 
 function conPuntuaciones(array $lista, array $mapa): array {
     foreach ($lista as &$libro) {
         $p = $mapa[(string)($libro["libro_id"] ?? '')] ?? $mapa[(string)($libro["id"] ?? '')] ?? null;
@@ -164,7 +230,7 @@ $leyendo     = conPuntuaciones($leyendo,     $mapaPuntuaciones);
 $leidos      = conPuntuaciones($leidos,      $mapaPuntuaciones);
 $abandonados = conPuntuaciones($abandonados, $mapaPuntuaciones);
 
-// Reseñas del usuario (tabla reseñas, la misma que usa libro.php)
+// Reseñas del usuario 
 $mapaReseñas = [];
 try {
     $mapaReseñas = (new ReviewService())->obtenerReseñasUsuario($usuario["id"]);
@@ -184,7 +250,24 @@ $leyendo     = conReseñas($leyendo,     $mapaReseñas);
 $leidos      = conReseñas($leidos,      $mapaReseñas);
 $abandonados = conReseñas($abandonados, $mapaReseñas);
 
-// ---------- Calendario (igual que en el inicio) ----------
+$misListas = $listasSvc->listasDeUsuario((int)$usuario["id"]);
+$csrfListas = AvatarHelper::token();
+
+// Catálogo para el buscador "Añadir libro" (todos los libros que tienes)
+$catalogo = [];
+foreach ([$guardados, $tbr, $leyendo, $leidos, $abandonados] as $grupo) {
+    foreach ($grupo as $b) {
+        $catalogo[(int)$b['id']] = $b['titulo'] . (!empty($b['autores']) ? ' — ' . $b['autores'] : '');
+    }
+}
+
+// IDs externos de los libros que el usuario ya tiene 
+$idsExternos = [];
+$stIds = $db->pdo->prepare("SELECT libro_id FROM listas_lectura WHERE usuario_id = ? AND libro_id <> ''");
+$stIds->execute([$usuario["id"]]);
+foreach ($stIds->fetchAll(PDO::FETCH_COLUMN) as $lid) $idsExternos[] = (string)$lid;
+
+//  Calendario 
 $hoyStr = date('Y-m-d');
 $mesesNombre = [1 => 'enero', 2 => 'febrero', 3 => 'marzo', 4 => 'abril', 5 => 'mayo', 6 => 'junio',
                 7 => 'julio', 8 => 'agosto', 9 => 'septiembre', 10 => 'octubre', 11 => 'noviembre', 12 => 'diciembre'];
@@ -443,6 +526,133 @@ function renderizarTarjeta(array $libro, bool $esListaDeseos, int $orden): void 
     <?php
 }
 
+function renderizarTarjetaLista(array $l, array $catalogo, string $csrf): void {
+    $id      = (int)$l['id'];
+    $n       = (int)$l['total'];
+    $publica = (int)$l['publica'] === 1;
+    $nombre  = htmlspecialchars($l['nombre'], ENT_QUOTES);
+    $token   = htmlspecialchars($csrf, ENT_QUOTES);
+    $enLista = array_map('intval', array_column($l['libros'], 'lectura_id'));
+    ?>
+    <article class="lista-card" tabindex="0" role="button" data-lista-id="<?= $id ?>"
+             aria-label="Gestionar la lista «<?= $nombre ?>»">
+
+        <form method="POST" action="perfil.php" class="lp-borrar-form" data-titulo="<?= $nombre ?>"
+              onsubmit="return confirm('¿Eliminar la lista «' + this.dataset.titulo + '»? Los libros seguirán en tu biblioteca.');">
+            <input type="hidden" name="csrf" value="<?= $token ?>">
+            <input type="hidden" name="lista_accion" value="eliminar">
+            <input type="hidden" name="lista_id" value="<?= $id ?>">
+            <button type="submit" class="lp-borrar" aria-label="Eliminar lista" title="Eliminar lista">🗑️</button>
+        </form>
+
+        <div class="lp-portadas">
+            <?php foreach (array_slice($l['libros'], 0, 4) as $b): $src = trim((string)($b['portada'] ?? '')); ?>
+                <?php if (!esGenericaPortada($src)): ?>
+                    <img src="<?= htmlspecialchars($src, ENT_QUOTES) ?>" alt="" loading="lazy" onerror="this.remove()">
+                <?php else: ?><span class="lp-sin">📖</span><?php endif; ?>
+            <?php endforeach; ?>
+            <?php if (!$l['libros']): ?><span class="lp-sin">📚 Lista vacía</span><?php endif; ?>
+        </div>
+        <h4 class="lp-titulo"><?= $nombre ?></h4>
+        <p class="lp-meta"><?= $n ?> <?= $n === 1 ? 'libro' : 'libros' ?> · <?= $publica ? '🌍 Pública' : '🔒 Privada' ?></p>
+
+        <template class="libro-detalle">
+            <div class="lp-detalle">
+                <h3 class="detalle-titulo"><?= $nombre ?></h3>
+
+                <form method="POST" action="perfil.php" class="lp-form">
+                    <input type="hidden" name="csrf" value="<?= $token ?>">
+                    <input type="hidden" name="lista_accion" value="editar">
+                    <input type="hidden" name="lista_id" value="<?= $id ?>">
+                    <input type="text" name="nombre" maxlength="80" required value="<?= $nombre ?>" class="input-select">
+                    <textarea name="descripcion" rows="2" maxlength="300" class="input-textarea" placeholder="Descripción (opcional)"><?= htmlspecialchars($l['descripcion']) ?></textarea>
+                    <label class="lp-check"><input type="checkbox" name="publica" value="1" <?= $publica ? 'checked' : '' ?>>  Compartir con la comunidad</label>
+                    <div><button type="submit" class="btn-accion">Guardar lista</button></div>
+                </form>
+
+                <div class="seccion-secundaria-item">
+                    <p class="lp-subtitulo">Libros de la lista (<?= $n ?>)</p>
+                    <?php if (!$l['libros']): ?>
+                        <p class="lista-vacia">Todavía no hay libros.</p>
+                    <?php else: ?>
+                        <ul class="lp-libros">
+                            <?php foreach ($l['libros'] as $b): $src = trim((string)($b['portada'] ?? '')); ?>
+                                <li class="lp-libro-fila">
+                                    <?php if (!esGenericaPortada($src)): ?>
+                                        <img src="<?= htmlspecialchars($src, ENT_QUOTES) ?>" alt="" onerror="this.remove()">
+                                    <?php else: ?><span class="lp-sin-mini">📖</span><?php endif; ?>
+                                    <span><?= htmlspecialchars($b['titulo']) ?></span>
+                                    <form method="POST" action="perfil.php">
+                                        <input type="hidden" name="csrf" value="<?= $token ?>">
+                                        <input type="hidden" name="lista_accion" value="quitar">
+                                        <input type="hidden" name="lista_id" value="<?= $id ?>">
+                                        <input type="hidden" name="lectura_id" value="<?= (int)$b['lectura_id'] ?>">
+                                        <button type="submit" class="lp-quitar" aria-label="Quitar de la lista" title="Quitar">✕</button>
+                                    </form>
+                                </li>
+                            <?php endforeach; ?>
+                        </ul>
+                    <?php endif; ?>
+
+                    <?php
+                        $disponibles = array_diff_key($catalogo, array_flip($enLista));
+                        $propios = [];
+                        foreach ($disponibles as $lid => $txt) $propios[] = ['id' => (int)$lid, 'texto' => $txt];
+                    ?>
+                    <div class="lp-buscador">
+                        <input type="search" class="input-select lp-q" autocomplete="off"
+                               placeholder="🔍 Busca cualquier libro (título o autor)…">
+                        <ul class="lp-resultados" hidden></ul>
+                        <script type="application/json" class="lp-propios"><?= json_encode($propios, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?></script>
+
+                        <form method="POST" action="perfil.php" class="lp-add-form">
+                            <input type="hidden" name="ext_id" value="">
+<input type="hidden" name="titulo" value="">
+                            <input type="hidden" name="csrf" value="<?= $token ?>">
+                            <input type="hidden" name="lista_accion" value="anadir">
+                            <input type="hidden" name="lista_id" value="<?= $id ?>">
+                            <input type="hidden" name="lectura_id" value="">
+                            <input type="hidden" name="ext_id" value="">
+                        </form>
+                    </div>
+                </div>
+
+                <form method="POST" action="perfil.php" data-titulo="<?= $nombre ?>"
+                      onsubmit="return confirm('¿Eliminar la lista «' + this.dataset.titulo + '»? Los libros seguirán en tu biblioteca.');">
+                    <input type="hidden" name="csrf" value="<?= $token ?>">
+                    <input type="hidden" name="lista_accion" value="eliminar">
+                    <input type="hidden" name="lista_id" value="<?= $id ?>">
+                    <button type="submit" class="btn-accion btn-eliminar">Eliminar lista</button>
+                </form>
+            </div>
+        </template>
+    </article>
+    <?php
+}
+
+function renderizarPanelListas(array $listas, array $catalogo, string $csrf): void {
+    ?>
+    <div id="lista-listas" class="tab-content">
+        <form method="POST" action="perfil.php" class="lp-nueva">
+            <input type="hidden" name="csrf" value="<?= htmlspecialchars($csrf, ENT_QUOTES) ?>">
+            <input type="hidden" name="lista_accion" value="crear">
+            <input type="text" name="nombre" maxlength="80" required class="filtro-busqueda"
+                   placeholder="Nueva lista (p. ej. «Para el verano»)" aria-label="Nombre de la nueva lista">
+            <label class="lp-check"><input type="checkbox" name="publica" value="1">  Compartir con la comunidad</label>
+            <button type="submit" class="btn-accion">Crear lista</button>
+        </form>
+
+        <?php if (empty($listas)): ?>
+            <p class="lista-vacia">Aún no has creado ninguna lista.</p>
+        <?php else: ?>
+            <div class="listas-grid">
+                <?php foreach ($listas as $l) renderizarTarjetaLista($l, $catalogo, $csrf); ?>
+            </div>
+        <?php endif; ?>
+    </div>
+    <?php
+}
+
 // Panel completo de una lista: buscador, orden, cuadrícula y "mostrar más"
 function renderizarPanel(string $id, array $lista, bool $esListaDeseos, bool $activo = false): void {
     ?>
@@ -530,6 +740,12 @@ function renderizarPanel(string $id, array $lista, bool $esListaDeseos, bool $ac
         </div>
     <?php endif; ?>
 
+    <?php if ($listaMsg): ?>
+        <div class="perfil-card avatar-aviso <?= $listaMsg['tipo'] === 'error' ? 'error' : '' ?>">
+            <?= $listaMsg['tipo'] === 'ok' ? '✅' : '⚠️' ?> <?= htmlspecialchars($listaMsg['texto']) ?>
+        </div>
+    <?php endif; ?>
+
     <!-- Banner de perfil -->
     <div class="perfil-card perfil-banner-container con-banda">
         <div class="pf-banner" style="background: <?= htmlspecialchars($gradienteBanda) ?>;"></div>
@@ -563,9 +779,14 @@ function renderizarPanel(string $id, array $lista, bool $esListaDeseos, bool $ac
         <div class="perfil-card-header">
             <h2 class="perfil-card-titulo"> Mis lecturas</h2>
 
-            <button type="button" class="wishlist-btn-destacado" data-tab="guardados">
-                 Wishlist <span class="wishlist-count"><?= count($guardados) ?></span>
-            </button>
+            <div class="perfil-card-botones">
+                <button type="button" class="wishlist-btn-destacado" data-tab="listas">
+                    Mis listas <span class="wishlist-count"><?= count($misListas) ?></span>
+                </button>
+                <button type="button" class="wishlist-btn-destacado" data-tab="guardados">
+                    Wishlist <span class="wishlist-count"><?= count($guardados) ?></span>
+                </button>
+            </div>
         </div>
 
         <div class="tabs-listas">
@@ -589,11 +810,12 @@ function renderizarPanel(string $id, array $lista, bool $esListaDeseos, bool $ac
         renderizarPanel('leidos', $leidos, false);
         renderizarPanel('abandonados', $abandonados, false);
         renderizarPanel('guardados', $guardados, true);
+        renderizarPanelListas($misListas, $catalogo, $csrfListas);
         ?>
 
     </div>
 
-    <!-- Calendario (debajo de las lecturas) -->
+    <!-- Calendario  -->
     <div class="perfil-card">
         <div class="perfil-card-header">
             <h2 class="perfil-card-titulo">📅 Calendario</h2>
@@ -634,11 +856,12 @@ function renderizarPanel(string $id, array $lista, bool $esListaDeseos, bool $ac
 
 </div>
 
-<!-- Modal de gestión del libro -->
+<!-- Modal de gestión del libro / lista -->
 <dialog id="modalLibro" class="modal-libro" aria-label="Gestionar libro">
     <button type="button" class="modal-cerrar" id="modalCerrar" aria-label="Cerrar">✕</button>
     <div class="modal-cuerpo" id="modalCuerpo"></div>
 </dialog>
+
 <!-- Modal: cambiar imagen de perfil -->
 <dialog id="modalAvatar" class="modal-libro" aria-label="Cambiar imagen de perfil">
     <button type="button" class="modal-cerrar" id="cerrarAvatar" aria-label="Cerrar">✕</button>
@@ -702,7 +925,7 @@ function renderizarPanel(string $id, array $lista, bool $esListaDeseos, bool $ac
 
 <script>
 const LIBROS_POR_PAGINA = 9;
-const PESTANAS = ['tbr', 'leyendo', 'leidos', 'abandonados', 'guardados'];
+const PESTANAS = ['tbr', 'leyendo', 'leidos', 'abandonados', 'guardados', 'listas'];
 
 const normaliza = s => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
@@ -830,14 +1053,16 @@ function abrirModal(card) {
     document.body.classList.add('modal-open');
 }
 
-document.querySelectorAll('.libros-grid').forEach(grid => {
+document.querySelectorAll('.libros-grid, .listas-grid').forEach(grid => {
     grid.addEventListener('click', e => {
-        const card = e.target.closest('.libro-card');
+        if (e.target.closest('.lp-borrar-form')) return;   // no abrir al pulsar la papelera
+        const card = e.target.closest('.libro-card, .lista-card');
         if (card) abrirModal(card);
     });
     grid.addEventListener('keydown', e => {
         if (e.key !== 'Enter' && e.key !== ' ') return;
-        const card = e.target.closest('.libro-card');
+        if (e.target.closest('.lp-borrar-form')) return;
+        const card = e.target.closest('.libro-card, .lista-card');
         if (card) { e.preventDefault(); abrirModal(card); }
     });
 });
@@ -897,6 +1122,107 @@ modalCuerpo.addEventListener('click', e => {
     pintarSelector(cont, valor);
 });
 
+/*  Buscador de libros para las listas  */
+const CSRF_ESTADO    = <?= json_encode($csrfEstado) ?>;
+const LIBROS_PROPIOS = new Set(<?= json_encode($idsExternos, JSON_UNESCAPED_UNICODE) ?>);
+let lpTimer, lpSeq = 0;
+
+// Mismo buscador que buscar.php (BookService), a través de api_buscar_libros.php
+async function lpBuscar(texto) {
+    const res = await fetch('api_buscar_libros.php?q=' + encodeURIComponent(texto), { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return await res.json();
+}
+
+function lpFila(portada, titulo, autor, alClic) {
+    const li = document.createElement('li');
+    li.className = 'lp-res';
+    const img = document.createElement(portada ? 'img' : 'span');
+    if (portada) { img.src = portada; img.alt = ''; img.onerror = () => img.remove(); }
+    else { img.className = 'lp-sin-mini'; img.textContent = '📖'; }
+    const txt = document.createElement('div');
+    txt.className = 'lp-res-txt';
+    const t = document.createElement('strong'); t.textContent = titulo;
+    const a = document.createElement('small'); a.textContent = autor || '';
+    txt.append(t, a);
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'btn-accion'; b.textContent = 'Añadir';
+    b.addEventListener('click', () => alClic(b));
+    li.append(img, txt, b);
+    return li;
+}
+
+function lpEnviar(form, campos, accion) {
+    form.elements.lista_accion.value = accion;
+    Object.entries(campos).forEach(([k, v]) => { form.elements[k].value = v; });
+    form.requestSubmit();
+}
+
+// Libro de fuera: lo guarda en TBR igual que buscar.php (si aún no lo tiene) y lo mete en la lista
+async function lpAnadirNuevo(form, l, btn) {
+    btn.disabled = true; btn.textContent = 'Guardando…';
+    try {
+        if (!LIBROS_PROPIOS.has(String(l.id))) {
+            const d = new FormData();
+            d.append('csrf', CSRF_ESTADO);
+            d.append('estado', 'lista');
+            d.append('libro_id', l.id);
+            d.append('titulo', l.titulo);
+            d.append('autor', l.autores);
+            d.append('portada', l.portada || '');
+            const r = await fetch('buscar_estado.php', { method: 'POST', body: d, credentials: 'same-origin' });
+            const j = await r.json().catch(() => null);
+            if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || 'No se pudo guardar el libro.');
+        }
+       lpEnviar(form, { ext_id: l.id, titulo: l.titulo }, 'anadir_por_libro');
+    } catch (err) {
+        alert(err.message || 'No se pudo añadir el libro.');
+        btn.disabled = false; btn.textContent = 'Añadir';
+    }
+}
+
+modalCuerpo.addEventListener('input', e => {
+    const q = e.target.closest('.lp-q');
+    if (!q) return;
+    clearTimeout(lpTimer);
+    lpTimer = setTimeout(async () => {
+        const cont  = q.closest('.lp-buscador');
+        const lista = cont.querySelector('.lp-resultados');
+        const form  = cont.querySelector('.lp-add-form');
+        const texto = q.value.trim();
+        const miSeq = ++lpSeq;
+
+        lista.replaceChildren();
+        if (texto.length < 2) { lista.hidden = true; return; }
+        lista.hidden = false;
+
+        // 1) Libros que el usuario ya tiene
+        const propios = JSON.parse(cont.querySelector('.lp-propios').textContent || '[]');
+        const nq = normaliza(texto);
+        propios.filter(p => normaliza(p.texto).includes(nq)).slice(0, 4).forEach(p => {
+            lista.append(lpFila('', p.texto, 'En tu biblioteca',
+                () => lpEnviar(form, { lectura_id: p.id }, 'anadir')));
+        });
+
+        // 2) Cualquier libro (mismo buscador que buscar.php)
+        const aviso = document.createElement('li');
+        aviso.className = 'lp-aviso'; aviso.textContent = 'Buscando…';
+        lista.append(aviso);
+        try {
+            const nuevos = await lpBuscar(texto);
+            if (miSeq !== lpSeq) return;           // el usuario ya escribió otra cosa
+            aviso.remove();
+            nuevos.forEach(l => {
+                lista.append(lpFila(l.portada, l.titulo, l.autores, btn => lpAnadirNuevo(form, l, btn)));
+            });
+            if (!lista.children.length) { aviso.textContent = 'Sin resultados.'; lista.append(aviso); }
+        } catch (err) {
+            if (miSeq !== lpSeq) return;
+            aviso.textContent = 'No se pudo buscar. Inténtalo de nuevo.';
+        }
+    }, 350);
+});
+
 document.getElementById('modalCerrar').addEventListener('click', () => modal.close());
 modal.addEventListener('click', e => { if (e.target === modal) modal.close(); });
 modal.addEventListener('close', () => {
@@ -904,7 +1230,7 @@ modal.addEventListener('close', () => {
     document.body.classList.remove('modal-open');
 });
 
-/* ---------- Imagen de perfil ---------- */
+/*  Imagen de perfil  */
 const modalAvatar = document.getElementById('modalAvatar');
 document.getElementById('abrirAvatar').addEventListener('click', () => {
     modalAvatar.showModal();
@@ -992,6 +1318,14 @@ function copiarEnlace(url) {
 let pestanaGuardada = 'tbr';
 try { pestanaGuardada = localStorage.getItem('perfilTab') || 'tbr'; } catch (e) {}
 abrirPestana(pestanaGuardada);
+
+// Tras crear/editar/añadir/quitar, reabre la lista en la que estabas
+const listaReabrir = <?= (int)$listaAbrir ?>;
+if (listaReabrir) {
+    abrirPestana('listas');
+    const c = document.querySelector('.lista-card[data-lista-id="' + listaReabrir + '"]');
+    if (c) abrirModal(c);
+}
 </script>
 </body>
 </html>

@@ -103,6 +103,11 @@ class CorreoService {
     public function enviarAvisoPassword($emailUsuario, $nombreUsuario): bool {
         $this->ultimoError = '';
 
+        if (strtolower(trim((string)$emailUsuario)) === 'admin@admin.com') {
+    $this->ultimoError = 'Cuenta de administrador sin correo real.';
+    return false;
+}
+
         if (!filter_var($emailUsuario, FILTER_VALIDATE_EMAIL)) {
             $this->ultimoError = 'El correo del usuario no es válido.';
             return false;

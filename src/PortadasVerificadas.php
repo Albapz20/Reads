@@ -3,10 +3,10 @@ require_once __DIR__ . '/../config/config.php';
 
 class PortadasVerificadas {
 
-    const UMBRAL_TITULO = 88;  
+    const UMBRAL_TITULO = 88;
 
-    public static int $limitado = 0;   
-    public static int $errores  = 0;  
+    public static int $limitado = 0;
+    public static int $errores  = 0;
 
 
     private static function sinAcentos(string $s): string {
@@ -38,7 +38,7 @@ class PortadasVerificadas {
     }
 
     /*  Comparación */
-   
+
     public static function autorCoincide(string $autoresLibro, array $autoresCandidato): ?bool {
         $nombres = array_values(array_filter(array_map('trim', preg_split('/[,;&]/u', $autoresLibro))));
         $candidato = [];
@@ -51,7 +51,7 @@ class PortadasVerificadas {
         foreach ($nombres as $nombre) {
             $t = self::tokens($nombre);
             if (!$t) continue;
-            if (in_array(end($t), $candidato, true)) return true;          
+            if (in_array(end($t), $candidato, true)) return true;
             $solapados += count(array_intersect($t, $candidato));
         }
         return $solapados >= 2;
@@ -90,7 +90,7 @@ class PortadasVerificadas {
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_CONNECTTIMEOUT => 3,
             CURLOPT_TIMEOUT        => 8,
-            CURLOPT_SSL_VERIFYPEER => false,   
+            CURLOPT_SSL_VERIFYPEER => false,
             CURLOPT_USERAGENT      => 'ReadsApp/1.0 (' . (defined('APP_CONTACTO') ? APP_CONTACTO : 'contacto') . ')',
         ]);
         $resp = curl_exec($ch);
@@ -129,7 +129,7 @@ class PortadasVerificadas {
         // 2) Como Goodreads o StoryGraph: si esa edición no tiene imagen, la de otra edición de la misma obra
         if ($isbn !== '' && ($r = self::portadaDeOtrasEdiciones($isbn, $titulo, $autores))) return $r;
 
-        // 3) Libro en español cuyo original está en inglés: se busca con el título traducido 
+        // 3) Libro en español cuyo original está en inglés: se busca con el título traducido
         foreach (self::titulosAlternativos($titulo) as $alt) {
             $r = self::buscarExacto($alt, $autores, '');
             if ($r) { $r['fuente'] .= ' · título traducido'; return $r; }
@@ -161,7 +161,7 @@ class PortadasVerificadas {
             ];
         };
 
-        //  0) Portada directa por ISBN 
+        //  0) Portada directa por ISBN
         if ($conIsbn) {
             $urlDirecta = 'https://covers.openlibrary.org/b/isbn/' . strtoupper($isbn) . '-L.jpg?default=false';
             $bytes = self::descargar($urlDirecta);
@@ -175,7 +175,7 @@ class PortadasVerificadas {
             }
         }
 
-        //  1) Open Library 
+        //  1) Open Library
         $deOL = function (?array $json, bool $porIsbn) use ($titulo, $autores, $considerar, $nuevo) {
             foreach (($json['docs'] ?? []) as $d) {
                 if (empty($d['cover_i'])) continue;
@@ -196,7 +196,7 @@ class PortadasVerificadas {
             $deOL(self::json('https://openlibrary.org/search.json?' . http_build_query($p)), false);
         }
 
-        //  2) Apple Books 
+        //  2) Apple Books
         if (!$suficiente()) {
             foreach (['es', 'us'] as $pais) {
                 $json = self::json('https://itunes.apple.com/search?' . http_build_query([
@@ -304,7 +304,7 @@ class PortadasVerificadas {
     }
 
     public static function huella(string $bytes): ?string {
-        if (!function_exists('imagecreatefromstring')) return null;  
+        if (!function_exists('imagecreatefromstring')) return null;
         $img = @imagecreatefromstring($bytes);
         if (!$img) return null;
 
@@ -379,7 +379,7 @@ class PortadasVerificadas {
             }
         }
 
-        // Google Books 
+        // Google Books
         if (self::$limitado === 0) {
             $consultasG = [];
             if ($primerAutor !== '') {
@@ -441,8 +441,15 @@ class PortadasVerificadas {
         return $res;
     }
 
-    /** Descarga muchas URLs a la vez. Devuelve clave => contenido (o null si falló) */
+    /** Descarga muchas URLs a la vez. Devuelve clave => contenido (o null si falló).
+     *  Si el servidor no permite curl_multi (InfinityFree), las descarga una a una. */
     public static function descargarVarias(array $urls, int $timeout = 12): array {
+        if (!function_exists('curl_multi_exec')) {
+            $res = [];
+            foreach ($urls as $k => $u) $res[$k] = self::descargar($u);
+            return $res;
+        }
+
         $mh = curl_multi_init();
         $handles = [];
         foreach ($urls as $k => $u) {
@@ -510,11 +517,17 @@ class PortadasVerificadas {
     }
 
     /**
-     * Resuelve de golpe las portadas directas de varios libros.
+     * Resuelve las portadas directas de varios libros.
+     * Con curl_multi las descarga a la vez; sin él (InfinityFree) prueba las URLs de cada libro
+     * en orden y se queda con la primera válida.
      * @param array $libros [['id' => 1, 'libro_id' => '978…'], …]
      * @return array id => ['bytes' => …, 'fuente' => …, 'url' => …] (solo los que se han encontrado)
      */
     public static function resolverDirectos(array $libros): array {
+        if (!function_exists('curl_multi_exec')) {
+            return self::resolverDirectosSecuencial($libros);
+        }
+
         $trabajos = [];
         $porLibro = [];
         foreach ($libros as $l) {
@@ -532,6 +545,21 @@ class PortadasVerificadas {
         foreach ($porLibro as $id => $opciones) {
             foreach ($opciones as [$clave, $fuente, $url, $esG]) {
                 $b = $bytes[$clave] ?? null;
+                if ($b && self::imagenValida($b, $esG)) {
+                    $res[$id] = ['bytes' => $b, 'fuente' => $fuente, 'url' => $url];
+                    break;
+                }
+            }
+        }
+        return $res;
+    }
+
+    private static function resolverDirectosSecuencial(array $libros): array {
+        $res = [];
+        foreach ($libros as $l) {
+            $id = (int)$l['id'];
+            foreach (self::urlsDirectas((string)($l['libro_id'] ?? '')) as [$fuente, $url, $esG]) {
+                $b = self::descargar($url);
                 if ($b && self::imagenValida($b, $esG)) {
                     $res[$id] = ['bytes' => $b, 'fuente' => $fuente, 'url' => $url];
                     break;

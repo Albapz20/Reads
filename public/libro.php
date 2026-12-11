@@ -1,4 +1,9 @@
- <?php
+<?php
+
+$t0 = microtime(true);
+
+require_once "../src/Rendimiento.php";
+Rendimiento::iniciar('libro');
 
 require_once "../src/BookService.php";
 require_once "../src/Database.php";
@@ -12,6 +17,8 @@ require_once "../src/GenerosHelper.php";
 require_once "../src/Traductor.php";
 require_once "../src/VibesService.php";
 require_once "../src/ComunidadService.php";
+require_once "../src/AvatarHelper.php";
+require_once "../src/ListasPersonalesService.php";
 
 $authUser = Auth::usuario();
 $reviewService = new ReviewService();
@@ -19,6 +26,32 @@ $ratingService = new RatingService();
 $service = new BookService();
 $db = new Database();
 $listaService = new ListaService();
+Rendimiento::usarPdo($db->pdo);
+Rendimiento::usuario($authUser ? (int)$authUser["id"] : null);
+Rendimiento::marca('arranque: requires + auth + conexión BD');
+
+
+$ADMIN_IDS = [3];
+$esDebug = isset($_GET['debug']) && $authUser && in_array((int)$authUser['id'], $ADMIN_IDS, true);
+
+if (session_status() === PHP_SESSION_NONE) @session_start();
+
+// Tabla de caché compartida entre todos los usuarios (se crea sola una vez)
+if (empty($_SESSION['tabla_cache_libros'])) {
+    try {
+        $db->pdo->exec(
+            "CREATE TABLE IF NOT EXISTS cache_libros (
+                id_externo     VARCHAR(100) NOT NULL PRIMARY KEY,
+                libro_json     MEDIUMTEXT NULL,
+                descripcion    MEDIUMTEXT NULL,
+                portada        VARCHAR(600) NULL,
+                desc_fallo_en  DATETIME NULL,
+                actualizado_en DATETIME NOT NULL
+            ) CHARACTER SET utf8mb4"
+        );
+        $_SESSION['tabla_cache_libros'] = true;
+    } catch (Throwable $e) {}
+}
 
 // Tema visual
 $tema = "pastel";
@@ -28,6 +61,7 @@ if ($authUser) {
     $tema = $datos["tema_visual"] ?? "pastel";
 }
 $tema = strtolower(trim($tema));
+Rendimiento::marca('tabla caché + tema del usuario');
 
 // Estados de lectura 
 $estados = [
@@ -53,10 +87,49 @@ function renderStars($rating) {
 if (!isset($_GET['id'])) die("Libro no encontrado");
 
 $id_externo = $_GET['id'];
+Rendimiento::ref((string)$id_externo);
 $descripcionURL = isset($_GET['desc']) ? trim(urldecode($_GET['desc'])) : '';
 
-// Intentar obtener el libro desde la API
-$libroAPI = $service->obtenerLibro($id_externo);
+$sesionPend = [];
+session_write_close();
+
+// Caché compartida: lo que ya se resolvió para cualquier usuario
+$cacheFila = null;
+try {
+    $stC = $db->pdo->prepare("SELECT * FROM cache_libros WHERE id_externo = ?");
+    $stC->execute([$id_externo]);
+    $cacheFila = $stC->fetch(PDO::FETCH_ASSOC) ?: null;
+} catch (Throwable $e) {}
+
+Rendimiento::marca('lectura de caché del libro');
+$libroAPI = null;
+$libroDeAPI = false;   // true solo si los datos vienen de la API (no del rescate de BD)
+$libroNoApi = false;   // true si la API no conoce este libro (se apunta en la caché para no insistir)
+$apiIntentada = false; // true si en ESTA visita se ha llamado a la API
+$cacheViva = false;
+$cacheNoExiste = false;
+
+
+$esIdLocal = (bool)preg_match('/^gr_/i', (string)$id_externo);
+
+if ($cacheFila && !empty($cacheFila['libro_json'])) {
+    $jsonC = json_decode($cacheFila['libro_json'], true);
+    $edadC = time() - strtotime((string)$cacheFila['actualizado_en']);
+    if (is_array($jsonC) && isset($jsonC['__noexiste'])) {
+        $cacheNoExiste = $edadC < 6 * 3600;        // la API no lo conocía: no reintentar durante 6 h
+    } elseif (is_array($jsonC) && $jsonC && $edadC < 30 * 86400) {
+        $libroAPI = $jsonC;                        // ficha cacheada (30 días)
+        $cacheViva = true;
+    }
+}
+if (!$libroAPI && !$esIdLocal && !$cacheNoExiste) {
+    // Intentar obtener el libro desde la API
+    $apiIntentada = true;
+    $libroAPI = $service->obtenerLibro($id_externo);
+    $libroDeAPI = (bool)$libroAPI;
+}
+
+Rendimiento::marca('obtenerLibro (API) o caché');
 
 // Rescate desde la base de datos si no se encuentra en la API
 if (!$libroAPI) {
@@ -79,8 +152,14 @@ if (!$libroAPI) {
         if (!empty($libroBD["libro_id"])) {
             $id_externo = $libroBD["libro_id"];
         }
+        $libroNoApi = $apiIntentada;   // la API acaba de fallar para este id: se recuerda
     } else {
-        die("No se pudo obtener información del libro.");
+        // Sin ficha local: si la caché decía "no existe", se da una oportunidad a la API antes de rendirse
+        if ($cacheNoExiste && !$esIdLocal) {
+            $libroAPI = $service->obtenerLibro($id_externo);
+            $libroDeAPI = (bool)$libroAPI;
+        }
+        if (!$libroAPI) die("No se pudo obtener información del libro.");
     }
 }
 
@@ -146,6 +225,7 @@ $descLog = [
     'titulo'    => $titulo,
     'autor'     => $autor,
     'desc_api_caracteres' => (trim((string)$descripcion) === 'Sin descripción disponible.') ? 0 : mb_strlen(trim((string)$descripcion)),
+    'cache_libro' => $cacheViva ? 'libro leído de la caché (sin llamar a la API)' : ($libroDeAPI ? 'libro pedido a la API' : 'libro rescatado de la BD' . ($esIdLocal ? ' (id importado gr_: sin llamadas a APIs)' : ($libroNoApi ? ' (la API no lo conoce; se recuerda 6 h)' : ''))),
 ];
 
 // Función auxiliar para consultar APIs que devuelven JSON
@@ -159,7 +239,7 @@ if (!function_exists('lbJson')) {
             CURLOPT_TIMEOUT        => 5,
             CURLOPT_USERAGENT      => 'ReadsApp/1.0 (' . (defined('APP_CONTACTO') ? APP_CONTACTO : 'contacto') . ')',
         ]);
-        $resp = curl_exec($ch);
+        $resp = Rendimiento::exec($ch, $url);
         curl_close($ch);
         return $resp ? (json_decode($resp, true) ?: []) : [];
     }
@@ -168,11 +248,25 @@ $sinDesc = function ($d) {
     return trim((string)$d) === '' || $d === "Sin descripción disponible.";
 };
 
-if (session_status() === PHP_SESSION_NONE) @session_start();
+// Descripción ya resuelta (y traducida) en una visita anterior de cualquier usuario
+$descDeCache = false;
+if ($descripcionURL === '' && $cacheFila && !$sinDesc($cacheFila['descripcion'] ?? '')) {
+    $descripcion = $cacheFila['descripcion'];
+    $descDeCache = true;
+    $descLog['cache_desc'] = 'descripción leída de la caché';
+}
+
 $claveFallo = 'desc_fail_' . md5($id_externo . '|' . $titulo);
-// Si ya falló hace menos de 6 h, no repetir las búsquedas externas (con ?debug sí se repiten)
-$saltarRescates = !isset($_GET['debug']) && isset($_SESSION[$claveFallo]) && (time() - $_SESSION[$claveFallo]) < 6 * 3600;
+// Si ya falló hace poco (para cualquier usuario o en esta sesión), no repetir las búsquedas externas
+$fallo24h = $cacheFila && !empty($cacheFila['desc_fallo_en'])
+         && strtotime((string)$cacheFila['desc_fallo_en']) > time() - 86400;
+$saltarRescates = !$esDebug && (
+    $fallo24h ||
+    (isset($_SESSION[$claveFallo]) && (time() - $_SESSION[$claveFallo]) < 6 * 3600)
+);
 $apiKey = (string)config('google_books_key', '');
+
+Rendimiento::marca('procesar datos del libro');
 
 // Si la API no trae descripción, buscarla en la tabla libros y en listas_lectura
 if ($sinDesc($descripcion)) {
@@ -198,6 +292,8 @@ if ($sinDesc($descripcion)) {
         }
     }
 }
+
+Rendimiento::marca('descripción: búsqueda en BD');
 
 // Descripción de rescate con Google Books
 if (!$saltarRescates && $sinDesc($descripcion)) {
@@ -244,7 +340,7 @@ if (!$saltarRescates && $sinDesc($descripcion)) {
                 CURLOPT_TIMEOUT => 6,
                 CURLOPT_USERAGENT => 'Mozilla/5.0'
             ]);
-            $json = curl_exec($ch);
+            $json = Rendimiento::exec($ch, $urlAPI);
             $codigoHttp = curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
             if ($codigoHttp < 500) break;
@@ -420,12 +516,14 @@ if (empty(trim($descripcion))) {
     $descripcion = "Sin descripción disponible.";
 }
 if ($sinDesc($descripcion)) {
-    $_SESSION[$claveFallo] = time();   // recordar el fallo para no repetir las búsquedas
+    $sesionPend[$claveFallo] = time();   // recordar el fallo para no repetir las búsquedas
 }
+
+Rendimiento::marca('descripción: rescates externos (Google/OL/Apple/otra edición)');
 
 // Descripción siempre en español: si está en inglés se traduce (y la traducción queda guardada)
 $descTraducida = false;
-if (!$sinDesc($descripcion) && Traductor::esIngles((string)$descripcion)) {
+if (!$descDeCache && !$sinDesc($descripcion) && Traductor::esIngles((string)$descripcion)) {
     $claveTrad = 'trad_fail_' . md5((string)$descripcion);
     $tradFalloReciente = isset($_SESSION[$claveTrad]) && (time() - $_SESSION[$claveTrad]) < 3600;
 
@@ -448,15 +546,21 @@ if (!$sinDesc($descripcion) && Traductor::esIngles((string)$descripcion)) {
             }
         } else {
             $descLog['traduccion'] = 'no se pudo traducir (¿falta deepl_key o se agotó el límite?)';
-            $_SESSION[$claveTrad] = time();  
+            $sesionPend[$claveTrad] = time();  
         }
     }
 }
 
-// Portada de rescate: solo si no hay ninguna, y solo se acepta si el libro encontrado es el mismo (título y autor coinciden)
+Rendimiento::marca('traducción (DeepL)');
+
+// Portada de rescate: primero la caché; si no hay ninguna, se busca y solo se acepta si el libro encontrado es el mismo
+if (strpos($portada, 'placehold.co') !== false && $cacheFila && !empty($cacheFila['portada'])) {
+    $portada = $cacheFila['portada'];
+    $descLog['cache_portada'] = 'portada leída de la caché';
+}
 if (strpos($portada, 'placehold.co') !== false) {
     $claveCov = 'cov_fail_' . md5($id_externo . '|' . $titulo);
-    $covFalloReciente = !isset($_GET['debug']) && isset($_SESSION[$claveCov]) && (time() - $_SESSION[$claveCov]) < 6 * 3600;
+    $covFalloReciente = !$esDebug && isset($_SESSION[$claveCov]) && (time() - $_SESSION[$claveCov]) < 6 * 3600;
 
     if (!$covFalloReciente) {
         $cov = PortadasVerificadas::buscar(
@@ -467,10 +571,52 @@ if (strpos($portada, 'placehold.co') !== false) {
         if ($cov) {
             $portada = $cov['url'];
         } else {
-            $_SESSION[$claveCov] = time();   // no repetir la búsqueda en cada visita
+            $sesionPend[$claveCov] = time();   // no repetir la búsqueda en cada visita
         }
     }
 }
+
+Rendimiento::marca('portada de rescate');
+
+// Guardar en la caché compartida lo que se ha resuelto 
+$hayDesc    = $descripcionURL === '' && !$sinDesc($descripcion);
+$hayPortada = strpos($portada, 'placehold.co') === false;
+$puedeGuardarCache = (bool)$libroAPI;
+
+if ($puedeGuardarCache) {
+    $registrarFallo = $descripcionURL === '' && !$hayDesc && !$fallo24h;
+    $hayCambios = !$cacheFila
+               || (!$descDeCache && $hayDesc)
+               || ($hayPortada && empty($cacheFila['portada']))
+               || $registrarFallo
+               || $libroDeAPI
+               || $libroNoApi;
+    if ($hayCambios) {
+        try {
+            $jsonLibro = $libroDeAPI
+                ? json_encode($libroAPI, JSON_UNESCAPED_UNICODE)
+                : ($libroNoApi ? '{"__noexiste":1}' : ($cacheFila['libro_json'] ?? null));
+            $db->pdo->prepare(
+                "INSERT INTO cache_libros (id_externo, libro_json, descripcion, portada, desc_fallo_en, actualizado_en)
+                 VALUES (?, ?, ?, ?, ?, NOW())
+                 ON DUPLICATE KEY UPDATE
+                    libro_json     = COALESCE(VALUES(libro_json), libro_json),
+                    descripcion    = COALESCE(VALUES(descripcion), descripcion),
+                    portada        = COALESCE(VALUES(portada), portada),
+                    desc_fallo_en  = VALUES(desc_fallo_en),
+                    actualizado_en = IF(VALUES(libro_json) IS NULL, actualizado_en, NOW())"
+            )->execute([
+                $id_externo,
+                $jsonLibro,
+                $hayDesc ? $descripcion : null,
+                $hayPortada ? $portada : null,
+                $hayDesc ? null : ($registrarFallo ? date('Y-m-d H:i:s') : ($cacheFila['desc_fallo_en'] ?? null)),
+            ]);
+        } catch (Throwable $e) {}
+    }
+}
+
+Rendimiento::marca('guardar en caché');
 
 // Si la descripción se obtuvo por un rescate, guardarla en la lista del usuario
 if ($authUser && $descLog['desc_api_caracteres'] === 0 && !$sinDesc($descripcion)) {
@@ -482,6 +628,10 @@ if ($authUser && $descLog['desc_api_caracteres'] === 0 && !$sinDesc($descripcion
         )->execute([$descripcion, $authUser["id"], $id_externo, $titulo]);
     } catch (Throwable $e) {}
 }
+
+// Terminadas las consultas lentas: se reabre la sesión y se apuntan los avisos pendientes
+if (session_status() !== PHP_SESSION_ACTIVE) @session_start();
+foreach ($sesionPend as $kSes => $vSes) $_SESSION[$kSes] = $vSes;
 
 // Procesamiento de estado y páginas si el usuario está autenticado
 if ($_SERVER["REQUEST_METHOD"] === "POST" && !empty($_POST["accion"]) && $authUser) {
@@ -538,11 +688,14 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && !empty($_POST["accion"]) && $authUs
     exit;
 }
 
+Rendimiento::marca('guardar descripción en lista + POST estado');
+
 // Datos del usuario sobre este libro
 $estadoActual = null;
 $libroUser = null;
 $puntuacionUsuario = null;
 $miReseña = '';
+$miReseñaSpoiler = false;
 $colGenero = null;
 if ($authUser) {
     $stmt = $db->pdo->prepare("SELECT * FROM listas_lectura WHERE usuario_id = ? AND (libro_id = ? OR titulo = ?) LIMIT 1");
@@ -584,6 +737,7 @@ if ($authUser) {
     $miReseñaSpoiler = $reviewService->reseñaUsuarioEsSpoiler($authUser["id"], $id_externo);
 }
 
+Rendimiento::marca('datos del usuario (lista, géneros, puntuación, reseña)');
 $paginasTotales = $libroUser ? (int)$libroUser["paginas_totales"] : 0;
 $paginasLeidas  = $libroUser ? (int)$libroUser["paginas_leidas"] : 0;
 $progreso = 0;
@@ -598,20 +752,56 @@ if ($libroUser && $colGenero !== null) {
     $genActuales = normalizarGeneros(separarGeneros((string)($libroUser[$colGenero] ?? '')));
 }
 
+// Listas personalizadas: se cargan aunque el libro todavía no esté en la biblioteca
+$listasLibro = [];
+$csrfListas  = '';
+if ($authUser) {
+    $listasLibro = (new ListasPersonalesService($db->pdo))->listasParaLibro((int)$authUser["id"], $libroUser ? (int)$libroUser["id"] : 0);
+    $csrfListas  = AvatarHelper::token();
+    // Token que usa buscar_estado.php (el mismo que en buscar.php)
+    if (empty($_SESSION['csrf_estado'])) $_SESSION['csrf_estado'] = bin2hex(random_bytes(16));
+}
+$numListasConLibro = count(array_filter($listasLibro, fn($l) => (int)$l['tiene'] === 1));
+
+Rendimiento::marca('listas personalizadas');
 $reseñas = $reviewService->obtenerReseñas($id_externo);
 $medias  = $ratingService->obtenerMedias($id_externo);
+
+Rendimiento::marca('reseñas + medias de la comunidad');
 
 // URL de portada segura para usarla dentro de CSS url
 $portadaCss = str_replace(["'", '"', '(', ')', ' ', "\n"], ['%27', '%22', '%28', '%29', '%20', ''], $portada);
 
+// Siempre visibles (formulario de puntuación)
 $metricas = [
-    'estrellas'  => ['⭐', 'General',           'estrellas',  '★'],
-    'romance'    => ['💖', 'Romance',           'romance',    '💖'],
-    'spicy'      => ['🌶️', 'Spicy',             'spicy',      '🌶️'],
-    'lagrimas'   => ['💧', 'Lágrimas / Drama',  'lagrimas',   '💧'],
-    'plot_twist' => ['⚡', 'Plot Twist',        'plot_twist', '⚡'],
-    'humor'      => ['😂', 'Humor',             'humor',      '😂'],
-    'tension'    => ['😱', 'Tensión',           'tension',    '😱'],
+    'estrellas'  => ['⭐', 'General',    'estrellas',  '★'],
+    'romance'    => ['💖', 'Romance',    'romance',    '💖'],
+    'plot_twist' => ['⚡', 'Plot Twist', 'plot_twist', '⚡'],
+];
+// Dentro del "Ver más" (formulario de puntuación)
+$metricasExtra = [
+    'spicy'      => ['🌶️', 'Spicy',            'spicy',      '🌶️'],
+    'lagrimas'   => ['💧', 'Lágrimas / Drama', 'lagrimas',   '💧'],
+    'humor'      => ['😂', 'Humor',            'humor',      '😂'],
+    'tension'    => ['😱', 'Tensión',          'tension',    '😱'],
+    'accion'     => ['💥', 'Acción',           'accion',     '💥'],
+    'intriga'    => ['🕵️', 'Intriga',          'intriga',    '🕵️'],
+    'personajes' => ['🎭', 'Personajes',       'personajes', '🎭'],
+    'originalidad' => ['✨', 'Originalidad', 'originalidad', '✨'],
+];
+
+// Categorías de la media de la comunidad (solo se muestran las que tienen puntuaciones)
+$mediasComunidad = [
+    ['💖', 'Romance',      'media_romance'],
+    ['🌶️', 'Spicy',        'media_spicy'],
+    ['💧', 'Lágrimas',     'media_lagrimas'],
+    ['⚡', 'Plot Twist',   'media_plot_twist'],
+    ['😂', 'Humor',        'media_humor'],
+    ['😱', 'Tensión',      'media_tension'],
+    ['💥', 'Acción',       'media_accion'],
+    ['🕵️', 'Intriga',      'media_intriga'],
+    ['🎭', 'Personajes',   'media_personajes'],
+    ['✨', 'Originalidad', 'media_originalidad'],
 ];
 
 // Amigos que tienen este libro
@@ -619,24 +809,31 @@ $amigosConLibro = $authUser
     ? (new ComunidadService($db->pdo))->amigosConLibro((int)$authUser["id"], (string)$id_externo, $titulo)
     : [];
 
+Rendimiento::marca('amigos con el libro');
+
 // Tablero de vibes y fanarts
 $vibesService = new VibesService($db->pdo);
-// Primera visita: rellenar con fanarts de DeviantArt y Tumblr. Solo para usuarios con sesión.
-if ($authUser) {
-    $vibesService->autocompletar(
-        (string)$id_externo,
-        (string)$titulo,
-        ($autor !== "Autor desconocido") ? trim(explode(',', $autor)[0]) : '',
-        preg_match('/^(\d{9}[\dXx]|\d{13})$/', (string)$id_externo) ? (string)$id_externo : '',
-        (string)$descripcion
-    );
-    $descLog['deviantart'] = $vibesService->estado ?? 'FALTA actualizar src/VibesService.php (no tiene la propiedad estado)';  
+
+$vibesPendiente = false;
+if ($authUser && (DeviantArtService::disponible() || TumblrService::disponible())) {
+    try {
+        $stV = $db->pdo->prepare("SELECT ultima FROM libro_vibes_busquedas WHERE libro_id = ?");
+        $stV->execute([(string)$id_externo]);
+        $ultV = $stV->fetchColumn();
+        $vibesPendiente = !$ultV || (time() - strtotime((string)$ultV)) >= 7 * 86400;
+    } catch (Throwable $e) {}
+    if ($vibesPendiente && !$esDebug && isset($_SESSION['fanart_fallo']) && (time() - $_SESSION['fanart_fallo']) < 1800) {
+        $vibesPendiente = false;
+    }
 }
+$descLog['vibes_pendiente'] = $vibesPendiente ? 'sí (se lanzará por AJAX tras cargar)' : 'no';
+
+Rendimiento::marca('vibes: comprobar si toca autocompletar');
 $vibes = $vibesService->listar((string)$id_externo);
 $vibesPines    = array_values(array_filter($vibes, fn($v) => ($v['tipo'] ?? 'imagen') === 'pin'));
 $vibesImagenes = array_values(array_filter($vibes, fn($v) => ($v['tipo'] ?? 'imagen') !== 'pin'));
 
-$vbOnError = isset($_GET['debug'])
+$vbOnError = $esDebug
     ? "this.style.outline='4px solid red'"
     : "var f=this.closest('.vb-item'),m=f.parentNode;f.remove();if(!m.querySelector('.vb-item')){m.outerHTML='<p class=&quot;lb-empty&quot;>No se han podido cargar las imágenes.</p>';}";
 $descLog['vibes_en_bd'] = count($vibes) . ' imágenes' . (isset($vibes[0])
@@ -645,6 +842,8 @@ $descLog['vibes_en_bd'] = count($vibes) . ' imágenes' . (isset($vibes[0])
 
 $vibesMsg = $_SESSION['vibes_msg'] ?? null;
 unset($_SESSION['vibes_msg']);
+
+Rendimiento::marca('vibes: listar imágenes');
 
 // Mensaje de confirmación al guardar el estado del libro
 $libroMsg = $_SESSION['libro_msg'] ?? null;
@@ -659,6 +858,57 @@ $csrfVibes = $_SESSION['csrf_vibes'];
 if (empty($_SESSION['csrf_progreso'])) {
     $_SESSION['csrf_progreso'] = bin2hex(random_bytes(16));
 }
+$csrfProgreso = $_SESSION['csrf_progreso'];
+
+// Editar las fechas de lectura desde la ficha (inicio y fin, las veces que se quiera)
+if ($_SERVER["REQUEST_METHOD"] === "POST" && ($_POST['accion_fechas'] ?? '') === '1' && $authUser && $libroUser) {
+    $volverF = basename($_SERVER['SCRIPT_NAME']) . "?id=" . urlencode((string)$id_externo) . "#fechas";
+    $fechaOk = function (string $f): bool {
+        if ($f === '') return true;
+        $d = DateTime::createFromFormat('Y-m-d', $f);
+        return $d && $d->format('Y-m-d') === $f;
+    };
+    $ini = trim((string)($_POST['fecha_inicio'] ?? ''));
+    $fin = trim((string)($_POST['fecha_fin'] ?? ''));
+
+    if (!hash_equals($csrfProgreso, (string)($_POST['csrf'] ?? ''))) {
+        $_SESSION['libro_msg'] = 'La sesión ha caducado. Recarga e inténtalo de nuevo.';
+    } elseif (!$fechaOk($ini) || !$fechaOk($fin)) {
+        $_SESSION['libro_msg'] = 'Alguna fecha no es válida.';
+    } elseif ($ini !== '' && $fin !== '' && $fin < $ini) {
+        $_SESSION['libro_msg'] = 'La fecha de fin no puede ser anterior a la de inicio.';
+    } else {
+        if ($libroUser['estado'] === 'leido' && $fin === '') $fin = date('Y-m-d'); // para que cuente en estadísticas y Wrap Up
+        $db->pdo->prepare("UPDATE listas_lectura SET fecha_inicio = ?, fecha_fin = ? WHERE id = ? AND usuario_id = ?")
+                ->execute([$ini !== '' ? $ini : null, $fin !== '' ? $fin : null, $libroUser['id'], $authUser['id']]);
+        $_SESSION['libro_msg'] = 'Fechas actualizadas.';
+    }
+    header("Location: " . $volverF);
+    exit;
+}
+
+/* Notas de otros lectores.
+   Cada usuario puede haber guardado el mismo libro con un identificador distinto (Google, ISBN, Open Library...),
+   así que las notas se buscan por TODOS los ids conocidos de este libro, no solo por uno. */
+$refsNotas = [];
+if ($authUser) {
+    $refsNotas[(string)$id_externo] = true;
+    if ($libroUser && !empty($libroUser['libro_id'])) $refsNotas[(string)$libroUser['libro_id']] = true;
+
+    $titulosNotas = array_values(array_unique(array_filter([
+        (string)$titulo,
+        $libroUser ? (string)$libroUser['titulo'] : '',
+    ])));
+    try {
+        foreach ($titulosNotas as $tn) {
+            $stRefs = $db->pdo->prepare("SELECT DISTINCT libro_id FROM listas_lectura
+                                         WHERE titulo = ? AND libro_id IS NOT NULL AND libro_id <> '' LIMIT 20");
+            $stRefs->execute([$tn]);
+            foreach ($stRefs->fetchAll(PDO::FETCH_COLUMN) as $rid) $refsNotas[(string)$rid] = true;
+        }
+    } catch (Throwable $e) {}
+}
+$refsNotas = array_slice(array_keys($refsNotas), 0, 20);
 
 $misVibes = $authUser
     ? count(array_filter($vibes, fn($v) => (int)$v['usuario_id'] === (int)$authUser['id']))
@@ -668,6 +918,22 @@ $misVibes = $authUser
 $tituloBusqueda = trim(preg_replace('/\s*[\(\[\{].*?[\)\]\}]\s*/u', ' ', $titulo));
 $autorBusqueda  = ($autor !== "Autor desconocido") ? trim(explode(',', $autor)[0]) : '';
 $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
+
+// Filas de la media de la comunidad
+$hayExtras = false;
+$filasExtra = '';
+if ($medias && $medias["media_estrellas"] !== null) {
+    foreach ($mediasComunidad as [$emo, $nom, $col]) {
+        $v = $medias[$col] ?? null;
+        if ($v === null || (float)$v <= 0) continue;   // sin puntuaciones: no se muestra
+        $hayExtras = true;
+        $filasExtra .= '<div class="lb-media-row"><span>' . $emo . ' ' . htmlspecialchars($nom)
+                     . '</span><strong>' . round((float)$v, 1) . ' / 5</strong></div>';
+    }
+}
+
+Rendimiento::marca('notas, búsqueda fanart, medias (resto de PHP)');
+if ($esDebug) $descLog['tiempo_total_php'] = round(microtime(true) - $t0, 2) . ' s';
 
 ?>
 <!DOCTYPE html>
@@ -681,12 +947,23 @@ $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
     <link rel="stylesheet" href="/Reads/public/css/styles.css?v=<?= @filemtime(__DIR__ . '/css/styles.css') ?>">
     <script src="/Reads/public/main.js"></script>
     <style>
-        .lb-spoiler-check { display:flex; align-items:center; gap:8px; margin:10px 0 14px; font-size:.9rem; font-weight:600; cursor:pointer; }
-        .lb-spoiler-check input { width:auto; margin:0; }
-        .lb-spoiler-tag { display:inline-block; margin-left:8px; padding:2px 10px; border-radius:999px; background:#fff3cd; color:#7a5b00; font-size:.75rem; font-weight:700; }
-        .lb-spoiler { margin-top:6px; }
-        .lb-spoiler summary { cursor:pointer; font-size:.85rem; font-weight:600; opacity:.8; }
-        .lb-spoiler[open] summary { margin-bottom:6px; }
+        /* Botón "Añadir a lista" y su ventana */
+        .lb-lista-btn small { font-weight: 600; opacity: .75; }
+        .modal-listas { border: none; border-radius: 16px; padding: 22px; width: min(92vw, 420px); max-height: 85vh; overflow-y: auto; }
+        .modal-listas::backdrop { background: rgba(0,0,0,.5); }
+        .modal-listas h3 { margin: 0 30px 4px 0; }
+        .modal-listas .ml-sub { margin: 0 0 14px; font-size: .85rem; opacity: .75; }
+        .modal-listas .ml-cerrar { position: absolute; top: 10px; right: 12px; border: none; background: transparent;
+                                   font-size: 1.2rem; cursor: pointer; }
+        .modal-listas ul.lp-libro-listas { list-style: none; margin: 0 0 14px; padding: 0; }
+        .modal-listas ul.lp-libro-listas li { margin-bottom: 6px; }
+        .modal-listas .lp-toggle { width: 100%; display: flex; align-items: center; gap: 8px; text-align: left;
+                                   padding: 10px 12px; border-radius: 10px; border: 1px solid currentColor;
+                                   background: transparent; color: inherit; cursor: pointer; }
+        .modal-listas .lp-toggle .nom { flex: 1; }
+        .modal-listas .lp-toggle.activo { font-weight: 700; opacity: .85; }
+        .modal-listas input[type=text] { width: 100%; box-sizing: border-box; margin-bottom: 8px; }
+        .lp-aviso-lista { font-size: .8rem; opacity: .75; margin: 0 0 12px; }
     </style>
 </head>
 
@@ -734,6 +1011,10 @@ $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
                                 <span><?= $icono ?></span> <?= $nombre ?>
                             </button>
                         <?php endforeach; ?>
+                        <!-- Botón para añadir a una lista (abre una ventana); mismo estilo que los de estado -->
+                        <button type="button" class="lb-lista-btn" id="abrirListas">
+                            <span>📚</span> Listas<?php if ($numListasConLibro > 0): ?> <small>(<?= $numListasConLibro ?>)</small><?php endif; ?>
+                        </button>
                     </form>
                 <?php else: ?>
                     <p class="lb-login-hint"><a href="login.php">Inicia sesión</a> para guardar este libro, puntuarlo y escribir reseñas.</p>
@@ -753,8 +1034,10 @@ $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
 
             <section class="lb-card">
                 <h2>Sobre este libro</h2>
-                <?php if (isset($_GET['debug'])): ?>
-                    <pre style="font-size:.75rem; background:#f4f4f4; color:#222; padding:10px; border-radius:8px; overflow:auto;"><?= htmlspecialchars(print_r($descLog, true)) ?></pre>
+                <?php if ($esDebug): ?>
+                    <pre style="font-size:.75rem; background:#f4f4f4; color:#222; padding:10px; border-radius:8px; overflow:auto;"><?= htmlspecialchars(print_r($descLog, true)) ?>
+
+Referencias usadas para las notas: <?= htmlspecialchars(implode(', ', $refsNotas)) ?></pre>
                 <?php endif; ?>
                 <?php $descLimpia = strip_tags($descripcion); ?>
                 <p class="lb-desc <?= mb_strlen($descLimpia) > 550 ? 'clamp' : '' ?>" id="descTexto"><?= nl2br(htmlspecialchars($descLimpia, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')) ?></p>
@@ -922,6 +1205,7 @@ $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
                     <?php endforeach; ?>
                 <?php endif; ?>
             </section>
+
         </div>
 
         <!-- Columna lateral -->
@@ -948,23 +1232,42 @@ $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
                 <a href="editar_libro.php?id=<?= (int)$libroUser["id"] ?>&volver=libro" class="lb-link js-editar-progreso" data-id="<?= (int)$libroUser["id"] ?>" data-recargar="1">✏️ Editar progreso</a>
             </section>
 
+            <?php if (in_array($libroUser["estado"], ['leyendo', 'leido', 'abandonado'], true)): ?>
+            <section class="lb-card" id="fechas">
+                <h2>📅 Fechas de lectura</h2>
+                <form method="POST">
+                    <input type="hidden" name="accion_fechas" value="1">
+                    <input type="hidden" name="csrf" value="<?= htmlspecialchars($csrfProgreso) ?>">
+                    <label style="display:block; font-weight:600; font-size:.9rem; margin-bottom:10px;">Inicio
+                        <input type="date" name="fecha_inicio" value="<?= htmlspecialchars($libroUser['fecha_inicio'] ?? '') ?>" style="width:100%;">
+                    </label>
+                    <label style="display:block; font-weight:600; font-size:.9rem; margin-bottom:10px;">Fin
+                        <input type="date" name="fecha_fin" value="<?= htmlspecialchars($libroUser['fecha_fin'] ?? '') ?>" style="width:100%;">
+                    </label>
+                    <button type="submit" class="lb-btn">Guardar fechas</button>
+                </form>
+            </section>
+            <?php endif; ?>
+
             <?php if ($colGenero !== null): ?>
             <section class="lb-card">
-                <h2>Géneros</h2>
-                <form method="POST" action="guardar_generos.php" class="lb-generos">
-                    <input type="hidden" name="registro_id" value="<?= (int)$libroUser["id"] ?>">
-                    <input type="hidden" name="libro_ref" value="<?= htmlspecialchars($id_externo) ?>">
-                    <div class="lb-generos-chips">
-                        <?php foreach (array_keys(reglasGeneros()) as $g): ?>
-                            <label class="lb-gen-chip">
-                                <input type="checkbox" name="generos[]" value="<?= htmlspecialchars($g) ?>" <?= in_array($g, $genActuales, true) ? 'checked' : '' ?>>
-                                <span><?= estiloGenero($g)[0] ?> <?= htmlspecialchars($g) ?></span>
-                            </label>
-                        <?php endforeach; ?>
-                    </div>
-                    <p class="lb-empty">Se detectan solos. Si no son correctos, marca hasta 3.</p>
-                    <button type="submit" class="lb-btn">Guardar géneros</button>
-                </form>
+                <details class="lb-gen-details">
+                    <summary>Géneros</summary>
+                    <form method="POST" action="guardar_generos.php" class="lb-generos">
+                        <input type="hidden" name="registro_id" value="<?= (int)$libroUser["id"] ?>">
+                        <input type="hidden" name="libro_ref" value="<?= htmlspecialchars($id_externo) ?>">
+                        <div class="lb-generos-chips">
+                            <?php foreach (array_keys(reglasGeneros()) as $g): ?>
+                                <label class="lb-gen-chip">
+                                    <input type="checkbox" name="generos[]" value="<?= htmlspecialchars($g) ?>" <?= in_array($g, $genActuales, true) ? 'checked' : '' ?>>
+                                    <span><?= estiloGenero($g)[0] ?> <?= htmlspecialchars($g) ?></span>
+                                </label>
+                            <?php endforeach; ?>
+                        </div>
+                        <p class="lb-empty">Se detectan solos. Si no son correctos, marca hasta 3.</p>
+                        <button type="submit" class="lb-btn">Guardar géneros</button>
+                    </form>
+                </details>
             </section>
             <?php endif; ?>
             <?php endif; ?>
@@ -972,41 +1275,63 @@ $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
             <?php if ($authUser): ?>
             <section class="lb-card" id="puntuacion">
                 <h2>Tu puntuación</h2>
+
+                <?php
+                $filaRate = function ($emoji, $nombre, $campo, $icono) use ($puntuacionUsuario) {
+                    $valor = $puntuacionUsuario[$campo] ?? 0; ?>
+                    <div class="lb-rate-row">
+                        <label><?= $emoji ?> <?= $nombre ?>: <span id="val-<?= $campo ?>"><?= $valor ?></span>/5</label>
+                        <div class="icon-selector" data-target="input-<?= $campo ?>" data-label="val-<?= $campo ?>">
+                            <?php for ($i = 1; $i <= 5; $i++): ?><span data-val="<?= $i ?>"><?= $icono ?></span><?php endfor; ?>
+                        </div>
+                        <input type="hidden" name="<?= $campo ?>" id="input-<?= $campo ?>" value="<?= $valor ?>">
+                    </div>
+                <?php }; ?>
+
                 <form action="guardar_puntuacion.php" method="POST" class="lb-rate">
                     <input type="hidden" name="libro_id" value="<?= htmlspecialchars($id_externo) ?>">
 
-                    <?php foreach ($metricas as $clave => [$emoji, $nombre, $campo, $icono]):
-                        $valor = $puntuacionUsuario[$campo] ?? 0; ?>
-                        <div class="lb-rate-row">
-                            <label><?= $emoji ?> <?= $nombre ?>: <span id="val-<?= $campo ?>"><?= $valor ?></span>/5</label>
-                            <div class="icon-selector" data-target="input-<?= $campo ?>" data-label="val-<?= $campo ?>">
-                                <?php for ($i = 1; $i <= 5; $i++): ?><span data-val="<?= $i ?>"><?= $icono ?></span><?php endfor; ?>
-                            </div>
-                            <input type="hidden" name="<?= $campo ?>" id="input-<?= $campo ?>" value="<?= $valor ?>">
+                    <?php foreach ($metricas as [$emoji, $nombre, $campo, $icono]) $filaRate($emoji, $nombre, $campo, $icono); ?>
+
+                    <details class="lb-rate-mas">
+                        <summary>Ver más categorías</summary>
+                        <div class="lb-rate-mas-lista">
+                            <?php foreach ($metricasExtra as [$emoji, $nombre, $campo, $icono]) $filaRate($emoji, $nombre, $campo, $icono); ?>
                         </div>
-                    <?php endforeach; ?>
+                    </details>
 
                     <button type="submit" class="lb-btn">Guardar puntuación</button>
                 </form>
             </section>
             <?php endif; ?>
 
+            <!-- Media de la comunidad: solo se muestran las categorías con puntuaciones -->
             <section class="lb-card">
                 <h2>Media de la comunidad</h2>
                 <?php if ($medias && $medias["media_estrellas"] !== null): ?>
                     <div class="lb-stars-big"><?= renderStars(round($medias["media_estrellas"], 1)) ?></div>
                     <div class="lb-media-row"><span>⭐ General</span><strong><?= round($medias["media_estrellas"], 1) ?> / 5</strong></div>
-                    <div class="lb-media-row"><span>💖 Romance</span><strong><?= round($medias["media_romance"] ?? 0, 1) ?> / 5</strong></div>
-                    <div class="lb-media-row"><span>🌶️ Spicy</span><strong><?= round($medias["media_spicy"] ?? 0, 1) ?> / 5</strong></div>
-                    <div class="lb-media-row"><span>💧 Lágrimas</span><strong><?= round($medias["media_lagrimas"] ?? 0, 1) ?> / 5</strong></div>
-                    <div class="lb-media-row"><span>⚡ Plot Twist</span><strong><?= round($medias["media_plot_twist"] ?? 0, 1) ?> / 5</strong></div>
-                 <div class="lb-media-row"><span>😂 Humor</span><strong><?= round($medias["media_humor"] ?? 0, 1) ?> / 5</strong></div>
-                 <div class="lb-media-row"><span>😱 Tensión</span><strong><?= round($medias["media_tension"] ?? 0, 1) ?> / 5</strong></div>
-                
+
+                    <?php if ($hayExtras): ?>
+                        <details class="lb-media-mas">
+                            <summary>Ver más categorías</summary>
+                            <?= $filasExtra ?>
+                        </details>
+                    <?php endif; ?>
                 <?php else: ?>
                     <p class="lb-empty">Aún no hay puntuaciones.</p>
                 <?php endif; ?>
             </section>
+
+            <?php if ($authUser): ?>
+            <!-- Notas de otros lectores (según hasta dónde hayas llegado) -->
+            <section class="lb-card" id="notas-lectores"
+                     data-titulo="<?= htmlspecialchars($titulo, ENT_QUOTES, 'UTF-8') ?>"
+                     data-refs="<?= htmlspecialchars(json_encode($refsNotas, JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8') ?>">
+                <h2> Notas de otros lectores</h2>
+                <div id="notasCuerpo"><p class="lb-empty">Cargando…</p></div>
+            </section>
+            <?php endif; ?>
 
             <?php if ($authUser && $libroUser): ?>
             <section class="lb-card">
@@ -1040,6 +1365,60 @@ $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
     <?php include __DIR__ . '/progreso_modal.php'; ?>
 <?php endif; ?>
 
+<?php if ($authUser): ?>
+<!-- Ventana "Añadir a lista" -->
+<dialog id="modalListas" class="modal-listas" aria-label="Añadir a lista"
+        data-propio="<?= $libroUser ? '1' : '0' ?>"
+        data-libro-id="<?= htmlspecialchars((string)$id_externo) ?>"
+        data-titulo="<?= htmlspecialchars($titulo) ?>"
+        data-autor="<?= htmlspecialchars($autor) ?>"
+        data-portada="<?= htmlspecialchars($portada) ?>">
+    <button type="button" class="ml-cerrar" id="cerrarListas" aria-label="Cerrar">✕</button>
+    <h3>📚 Añadir a lista</h3>
+    <p class="ml-sub"><?= htmlspecialchars($titulo) ?></p>
+
+    <?php if (!empty($listasLibro)): ?>
+        <ul class="lp-libro-listas">
+            <?php foreach ($listasLibro as $ls): $tiene = (int)$ls['tiene'] === 1; ?>
+                <li>
+                    <form method="POST" action="listas_accion.php" class="js-lista-form">
+                        <input type="hidden" name="csrf" value="<?= htmlspecialchars($csrfListas) ?>">
+                        <input type="hidden" name="libro_ref" value="<?= htmlspecialchars((string)$id_externo) ?>">
+                        <input type="hidden" name="titulo" value="<?= htmlspecialchars($titulo) ?>">
+                        <input type="hidden" name="lectura_id" value="<?= $libroUser ? (int)$libroUser["id"] : 0 ?>">
+                        <input type="hidden" name="lista_id" value="<?= (int)$ls['id'] ?>">
+                        <input type="hidden" name="lista_accion" value="<?= $tiene ? 'quitar' : 'anadir' ?>">
+                        <button type="submit" class="lp-toggle <?= $tiene ? 'activo' : '' ?>"
+                                title="<?= $tiene ? 'Quitar de esta lista' : 'Añadir a esta lista' ?>">
+                            <span><?= $tiene ? '✓' : '＋' ?></span>
+                            <span class="nom"><?= htmlspecialchars($ls['nombre']) ?></span>
+                            <small><?= (int)$ls['publica'] === 1 ? '🌍' : '🔒' ?></small>
+                        </button>
+                    </form>
+                </li>
+            <?php endforeach; ?>
+        </ul>
+        <p class="lp-aviso-lista">Pulsa una lista para añadir el libro. Si ya está en ella (✓), al pulsar se quitará.</p>
+    <?php else: ?>
+        <p class="lb-empty">Aún no tienes listas. Crea la primera aquí abajo.</p>
+    <?php endif; ?>
+
+    <details class="vb-add" <?= empty($listasLibro) ? 'open' : '' ?>>
+        <summary>＋ Nueva lista con este libro</summary>
+        <form method="POST" action="listas_accion.php" class="js-lista-form">
+            <input type="hidden" name="csrf" value="<?= htmlspecialchars($csrfListas) ?>">
+            <input type="hidden" name="libro_ref" value="<?= htmlspecialchars((string)$id_externo) ?>">
+            <input type="hidden" name="titulo" value="<?= htmlspecialchars($titulo) ?>">
+            <input type="hidden" name="lectura_id" value="<?= $libroUser ? (int)$libroUser["id"] : 0 ?>">
+            <input type="hidden" name="lista_accion" value="crear_y_anadir">
+            <input type="text" name="nombre" maxlength="80" required placeholder="Nombre de la lista">
+            <label class="lp-check"><input type="checkbox" name="publica" value="1"> Compartir con la comunidad</label>
+            <button type="submit" class="lb-btn">Crear y añadir</button>
+        </form>
+    </details>
+</dialog>
+<?php endif; ?>
+
 <!-- Navegación flotante -->
 <div class="floating-nav-container">
     <nav class="quick-nav-floating">
@@ -1066,6 +1445,143 @@ $qFanart = urlencode(trim($tituloBusqueda . ' ' . $autorBusqueda . ' fanart'));
 
     </nav>
 </div>
+
+<?php if ($authUser): ?>
+<script>
+// Ventana "Añadir a lista"
+(function () {
+    const dlg = document.getElementById('modalListas');
+    const abrir = document.getElementById('abrirListas');
+    if (!dlg || !abrir) return;
+    const CSRF_ESTADO = <?= json_encode($_SESSION['csrf_estado'] ?? '') ?>;
+
+    abrir.addEventListener('click', () => dlg.showModal());
+    document.getElementById('cerrarListas').addEventListener('click', () => dlg.close());
+    dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
+
+    // Tras añadir/quitar, la página se recarga con #listas: se vuelve a abrir la ventana
+    if (location.hash === '#listas') dlg.showModal();
+
+    dlg.querySelectorAll('.js-lista-form').forEach(f => {
+        f.addEventListener('submit', async ev => {
+            if (dlg.dataset.propio === '1') return;   // ya está en tu biblioteca: envío normal
+            ev.preventDefault();
+            const btn = f.querySelector('button[type=submit]');
+            if (btn) btn.disabled = true;
+            try {
+                // Si el libro aún no está en tu biblioteca, se guarda con el estado oculto 'lista'
+                const d = new FormData();
+                d.append('csrf', CSRF_ESTADO);
+                d.append('estado', 'lista');
+                d.append('libro_id', dlg.dataset.libroId);
+                d.append('titulo', dlg.dataset.titulo);
+                d.append('autor', dlg.dataset.autor);
+                d.append('portada', dlg.dataset.portada);
+                const r = await fetch('buscar_estado.php', { method: 'POST', body: d, credentials: 'same-origin' });
+                const j = await r.json().catch(() => null);
+                if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || 'No se pudo guardar el libro.');
+                dlg.dataset.propio = '1';
+                f.submit();   // submit() no vuelve a disparar este evento
+            } catch (err) {
+                alert(err.message);
+                if (btn) btn.disabled = false;
+            }
+        });
+    });
+})();
+</script>
+
+<script>
+// Notas de otros lectores
+(function () {
+    const sec = document.getElementById('notas-lectores');
+    if (!sec) return;
+    const cuerpo = document.getElementById('notasCuerpo');
+    const CSRF = <?= json_encode($csrfProgreso) ?>;
+    const TIENE_LIBRO = <?= $libroUser ? 'true' : 'false' ?>;
+    let REFS = [];
+    try { REFS = JSON.parse(sec.dataset.refs || '[]'); } catch (e) {}
+
+    const escN = t => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    async function cargarNotas() {
+        try {
+            const qs = new URLSearchParams({ accion: 'notas' });
+            REFS.forEach(r => qs.append('libro_ref[]', r));
+            qs.append('titulo', sec.dataset.titulo || '');
+
+            const r = await fetch('api_progreso.php?' + qs.toString(), { credentials: 'same-origin' });
+            const d = await r.json();
+            if (!d.ok) { cuerpo.innerHTML = '<p class="lb-empty">No se pudieron cargar las notas.</p>'; return; }
+
+            let html = '';
+            const notas = d.notas || [];
+
+            if (!TIENE_LIBRO) {
+                html += '<p class="lb-empty">Añade este libro a tu biblioteca y marca tu progreso: verás las notas de otros lectores hasta donde hayas llegado.</p>';
+            } else if (!d.de_otros) {
+                html += d.bloqueadas > 0
+                    ? '<p class="lb-empty">Todavía no has llegado a ninguna nota de otros lectores (vas por el ' + d.mi_progreso + '%).</p>'
+                    : '<p class="lb-empty">Todavía nadie más ha dejado notas en este libro.</p>';
+            }
+
+            notas.forEach(n => {
+                const mia = Number(n.es_mia) === 1;
+                const donde = n.pagina ? 'pág. ' + n.pagina + ' · ' + n.porcentaje + '%' : n.porcentaje + '%';
+                const texto = escN(n.texto).replace(/\n/g, '<br>');
+                const cuerpoNota = Number(n.spoiler) === 1
+                    ? `<span class="lb-spoiler-tag">⚠️ Contiene spoiler</span>
+                       <details class="lb-spoiler"><summary>Mostrar nota (puede destripar el libro)</summary>${texto}</details>`
+                    : `<p>${texto}</p>`;
+                html += `<div class="nota-item">
+                    <div class="nota-cab"><strong>${mia ? 'Tú' : escN(n.autor)}</strong><span class="nota-pos">${donde}</span></div>
+                    ${cuerpoNota}
+                    ${mia ? `<button type="button" class="nota-borrar" data-id="${Number(n.id)}">🗑️ Borrar</button>` : ''}
+                </div>`;
+            });
+
+            if (d.bloqueadas > 0) {
+                html += `<p class="nota-bloqueada">🔒 Hay ${d.bloqueadas} ${d.bloqueadas === 1 ? 'nota' : 'notas'} de otros lectores más adelante. Se desbloquean a medida que avances en la lectura.</p>`;
+            }
+            cuerpo.innerHTML = html;
+        } catch (e) {
+            cuerpo.innerHTML = '<p class="lb-empty">No se pudieron cargar las notas.</p>';
+        }
+    }
+
+    cuerpo.addEventListener('click', async e => {
+        const b = e.target.closest('.nota-borrar');
+        if (!b || !confirm('¿Borrar esta nota?')) return;
+        b.disabled = true;
+        const body = new URLSearchParams({ csrf: CSRF, accion: 'borrar_nota', nota_id: b.dataset.id });
+        try { await fetch('api_progreso.php', { method: 'POST', body, credentials: 'same-origin' }); } catch (err) {}
+        cargarNotas();
+    });
+
+    document.addEventListener('DOMContentLoaded', cargarNotas);
+})();
+</script>
+<?php endif; ?>
+
+<?php if ($authUser && $vibesPendiente): ?>
+<script>
+// Fanarts automáticos 
+window.addEventListener('load', () => {
+    const d = new URLSearchParams({
+        csrf:        <?= json_encode($csrfVibes) ?>,
+        libro_id:    <?= json_encode((string)$id_externo) ?>,
+        titulo:      <?= json_encode((string)$titulo) ?>,
+        autor:       <?= json_encode(($autor !== "Autor desconocido") ? trim(explode(',', $autor)[0]) : '') ?>,
+        isbn:        <?= json_encode(preg_match('/^(\d{9}[\dXx]|\d{13})$/', (string)$id_externo) ? (string)$id_externo : '') ?>,
+        descripcion: <?= json_encode(mb_substr((string)$descripcion, 0, 2000)) ?>
+    });
+    fetch('vibes_auto.php', { method: 'POST', body: d, credentials: 'same-origin' })
+        .then(r => r.json())
+        .then(j => { if (j && j.ok && j.nuevos > 0) location.reload(); })
+        .catch(() => {});
+});
+</script>
+<?php endif; ?>
 
 <script>
 document.addEventListener('DOMContentLoaded', () => {

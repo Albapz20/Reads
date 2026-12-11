@@ -5,6 +5,7 @@ require_once "../src/Database.php";
 require_once "../src/ComunidadService.php";
 require_once "../src/ComunidadVistas.php";
 require_once "../src/helpers.php";
+require_once "../src/ListasPersonalesService.php";
 
 $usuario = Auth::usuario();
 if (!$usuario) {
@@ -14,7 +15,7 @@ if (!$usuario) {
 $yo = (int)$usuario["id"];
 $id = (int)($_GET['id'] ?? 0);
 
-if ($id === $yo) {           
+if ($id === $yo) {
     header("Location: perfil.php");
     exit;
 }
@@ -32,6 +33,10 @@ $p = $id > 0 ? $com->perfil($id, $yo) : null;
 if (!$p) http_response_code(404);
 
 $nombre = $p['usuario']['nombre'] ?? '';
+
+$listasPub = ($p && !$p['privado'])
+    ? (new ListasPersonalesService($db->pdo))->listasDeUsuario($id, true)
+    : [];
 
 // Wishlist del otro usuario (enlace público que ya usas en perfil.php)
 $urlWishlist = "lista_deseos.php?usuario_id=" . $id;
@@ -102,19 +107,17 @@ function pfEstanteria(array $libros): string
                 </div>
             </div>
 
- <?php if (!$p['privado'] || $p['sigo']): ?>
-    <div class="pf-accion">
-        <?= cmBotonSeguir($id, $p['sigo'], $csrf) ?>
-        <?php if (!$p['privado']): ?>
-            <a href="<?= cmH($urlWishlist) ?>" class="cm-btn"
-               style="background: <?= cmH(cmGradienteTema($p['tema'])) ?>; color:#fff; text-decoration:none;">
-                🎁 Wishlist
-            </a>
-        <?php endif; ?>
-    </div>
-<?php endif; ?>
-
-
+            <?php if (!$p['privado'] || $p['sigo']): ?>
+                <div class="pf-accion">
+                    <?= cmBotonSeguir($id, $p['sigo'], $csrf) ?>
+                    <?php if (!$p['privado']): ?>
+                        <a href="<?= cmH($urlWishlist) ?>" class="cm-btn"
+                           style="background: <?= cmH(cmGradienteTema($p['tema'])) ?>; color:#fff; text-decoration:none;">
+                            🎁 Wishlist
+                        </a>
+                    <?php endif; ?>
+                </div>
+            <?php endif; ?>
         </div>
     </section>
 
@@ -138,18 +141,18 @@ function pfEstanteria(array $libros): string
 
     <div class="pf-grid">
 
-        <!--  Columna principal  -->
+        <!-- ===== Columna principal ===== -->
         <div class="pf-main">
 
             <!-- Afinidad -->
             <section class="bs-card">
-                <h2> Afinidad lectora contigo</h2>
+                <h2>Afinidad lectora contigo</h2>
                 <?php if ($af): ?>
                     <div class="pf-afinidad" style="margin-top:12px;">
                         <?= cmAnillo((int)$af['indice'], $af['indice'] . '%', 'afinidad') ?>
                         <div class="texto">
-                            <p> <strong><?= (int)$af['libros'] ?></strong> <?= $af['libros'] === 1 ? 'libro' : 'libros' ?> en común</p>
-                            <p> <strong><?= (int)$af['autores'] ?></strong> <?= $af['autores'] === 1 ? 'autor' : 'autores' ?> en común</p>
+                            <p><strong><?= (int)$af['libros'] ?></strong> <?= $af['libros'] === 1 ? 'libro' : 'libros' ?> en común</p>
+                            <p><strong><?= (int)$af['autores'] ?></strong> <?= $af['autores'] === 1 ? 'autor' : 'autores' ?> en común</p>
                             <small style="opacity:.65;">
                                 <?php
                                     echo $af['indice'] >= 60 ? 'Casi gemelos lectores ✨'
@@ -179,7 +182,7 @@ function pfEstanteria(array $libros): string
 
             <!-- Leyendo ahora -->
             <section class="bs-card">
-                <h2> Leyendo ahora</h2>
+                <h2>Leyendo ahora</h2>
                 <?php if (empty($p['leyendo'])): ?>
                     <p class="cm-vacio"><?= cmH($nombre) ?> no está leyendo ningún libro ahora mismo.</p>
                 <?php else: ?>
@@ -191,7 +194,7 @@ function pfEstanteria(array $libros): string
 
             <!-- Últimos leídos -->
             <section class="bs-card">
-                <h2> Últimos libros leídos</h2>
+                <h2>Últimos libros leídos</h2>
                 <?php if (empty($p['recientes'])): ?>
                     <p class="cm-vacio">Todavía no ha terminado ningún libro.</p>
                 <?php else: ?>
@@ -202,40 +205,48 @@ function pfEstanteria(array $libros): string
             <!-- Quiere leer -->
             <?php if (!empty($p['quiere'])): ?>
             <section class="bs-card">
-                <h2> Quiere leer</h2>
+                <h2>Quiere leer</h2>
                 <?= pfEstanteria($p['quiere']) ?>
             </section>
             <?php endif; ?>
         </div>
 
-        <!--  Columna lateral  -->
+        <!-- ===== Columna lateral ===== -->
         <aside class="pf-side">
 
             <!-- Reto anual -->
             <section class="bs-card">
-                <h2> Reto <?= $p['anio'] ?></h2>
+                <h2>Reto <?= $p['anio'] ?></h2>
                 <div class="pf-reto" style="margin-top:12px;">
                     <?= cmAnillo($pctReto, $pctReto . '%') ?>
                     <p><strong><?= $p['leidos_anio'] ?></strong> de <?= $p['objetivo'] ?> libros</p>
                 </div>
             </section>
 
-            <!-- Estanterías -->
+            <!-- Estantería -->
             <section class="bs-card">
-                <h2> Su estantería</h2>
+                <h2>Su estantería</h2>
                 <ul class="pf-estantes">
-                    <li><span> Leídos</span><strong><?= $e['leido'] ?></strong></li>
-                    <li><span> Leyendo</span><strong><?= $e['leyendo'] ?></strong></li>
-                    <li><span> TBR</span><strong><?= $e['tbr'] ?></strong></li>
-                    <li><span> Wishlist</span><strong><?= $e['guardado'] ?></strong></li>
-                    <?php if ($e['abandonado'] > 0): ?><li><span> Abandonados</span><strong><?= $e['abandonado'] ?></strong></li><?php endif; ?>
+                    <li><span>Leídos</span><strong><?= $e['leido'] ?></strong></li>
+                    <li><span>Leyendo</span><strong><?= $e['leyendo'] ?></strong></li>
+                    <li><span>TBR</span><strong><?= $e['tbr'] ?></strong></li>
+                    <li><span>Wishlist</span><strong><?= $e['guardado'] ?></strong></li>
+                    <?php if ($e['abandonado'] > 0): ?><li><span>Abandonados</span><strong><?= $e['abandonado'] ?></strong></li><?php endif; ?>
                 </ul>
             </section>
+             <!-- Listas públicas -->
+            <?php foreach ($listasPub as $lp): if (empty($lp['libros'])) continue; ?>
+            <section class="bs-card" id="lst-<?= (int)$lp['id'] ?>">
+                <h2> <?= cmH($lp['nombre']) ?> <small class="lp-contador"><?= (int)$lp['total'] ?></small></h2>
+                <?php if ($lp['descripcion'] !== ''): ?><p class="bs-sub"><?= cmH($lp['descripcion']) ?></p><?php endif; ?>
+                <?= pfEstanteria($lp['libros']) ?>
+            </section>
+            <?php endforeach; ?>
 
             <!-- Géneros -->
             <?php if (!empty($p['generos'])): ?>
             <section class="bs-card">
-                <h2> Géneros favoritos</h2>
+                <h2>Géneros favoritos</h2>
                 <div class="pf-chips">
                     <?php foreach ($p['generos'] as $g => $n): ?>
                         <span class="pf-chip">
@@ -249,9 +260,8 @@ function pfEstanteria(array $libros): string
             <!-- Autor favorito -->
             <?php if ($p['autor_top']): ?>
             <section class="bs-card">
-                <h2> Autor más leído</h2>
+                <h2>Autor más leído</h2>
                 <div class="pf-autor">
-                  
                     <div>
                         <a href="autor.php?nombre=<?= urlencode($p['autor_top']) ?>"><?= cmH($p['autor_top']) ?></a>
                         <small><?= (int)$p['autor_top_n'] ?> <?= $p['autor_top_n'] === 1 ? 'libro' : 'libros' ?></small>
@@ -262,7 +272,7 @@ function pfEstanteria(array $libros): string
 
             <!-- Ritmo mensual -->
             <section class="bs-card">
-                <h2> Su <?= $p['anio'] ?> mes a mes</h2>
+                <h2>Su <?= $p['anio'] ?> mes a mes</h2>
                 <div class="pf-meses">
                     <?php foreach ($p['meses'] as $m => $c): ?>
                         <div class="pf-mes <?= $m === $topMes ? 'top' : '' ?>" title="<?= ucfirst($mesesNombre[$m - 1]) ?>: <?= $c ?>">
@@ -275,6 +285,8 @@ function pfEstanteria(array $libros): string
                     <p class="cm-vacio" style="margin-top:8px;">Su mejor mes: <strong><?= $mesesNombre[$topMes - 1] ?></strong> (<?= $p['meses'][$topMes] ?>)</p>
                 <?php endif; ?>
             </section>
+
+           
 
         </aside>
     </div>

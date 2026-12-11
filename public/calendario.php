@@ -1,4 +1,5 @@
 <?php
+date_default_timezone_set('Europe/Madrid');
 require_once "../src/Auth.php";
 require_once "../src/Database.php";
 require_once "../src/UserService.php";
@@ -359,7 +360,7 @@ function textoCuentaAtras(string $fecha): string {
                 <input type="hidden" name="accion" value="guardar_progreso_diario">
                 <input type="hidden" name="fecha_registro" id="modal_fecha">
 
-                <strong>📖 Anotar lectura de este día</strong>
+                <strong> Anotar lectura de este día</strong>
 
                 <label for="selLibro">Libro</label>
                 <select name="id_lista" id="selLibro" class="cal-input" required>

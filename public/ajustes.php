@@ -25,7 +25,7 @@ $temasDisponibles = [
     'azul'        => ['nombre' => 'Azul',        'icono' => '💙', 'bg' => '#edf5fc', 'border' => '#c9ddf1', 'text' => '#1f3a5c'],
     'sunset'      => ['nombre' => 'Sunset',      'icono' => '🌅', 'bg' => '#fff5ec', 'border' => '#fbd0a8', 'text' => '#4a1d0e'],
     'coffee'      => ['nombre' => 'Café',        'icono' => '☕', 'bg' => '#231a16', 'border' => '#5a443a', 'text' => '#f4e9d8'],
-   'dracula'     => ['nombre' => 'Dracula',     'icono' => '🧛', 'bg' => '#0d0d0f', 'border' => '#7a1420', 'text' => '#ff4d5e'],
+    'dracula'     => ['nombre' => 'Dracula',     'icono' => '🧛', 'bg' => '#0d0d0f', 'border' => '#7a1420', 'text' => '#ff4d5e'],
     'lavanda'     => ['nombre' => 'Lavanda',     'icono' => '🪻', 'bg' => '#f5f0ff', 'border' => '#d8c8f0', 'text' => '#4b3f72'],
 ];
 
@@ -398,6 +398,11 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["importar_goodreads"])
             }
             $iniciarCola = $importados > 0;
             $totalLibrosUsuario += $importados;
+
+            // Cola de portadas: se empieza de cero (se olvidan fallos y pausas de antes)
+            if ($iniciarCola) {
+                unset($_SESSION['cola_directo'], $_SESSION['cola_fallidas'], $_SESSION['cola_pausa_hasta']);
+            }
         } else {
             $mensaje = "Error: El archivo CSV está vacío o es inválido.";
         }
@@ -526,6 +531,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["enviar_contacto"])) {
     <?php endif; ?>
 
     <?php if ($iniciarCola): ?>
+        <!-- Progreso de portadas: solo lo ve el administrador. Para el resto el elemento existe pero oculto
+             (el JavaScript lo necesita para trabajar en silencio). -->
         <div class="panel card-panel" id="cola-progreso" <?= $esAdmin ? '' : 'hidden style="display:none"' ?>>
             <h2 class="card-title"> Buscando las portadas…</h2>
             <p class="card-subtitle">Puedes seguir usando la app: se van rellenando solas, también mientras navegas por otras páginas.</p>
@@ -807,8 +814,10 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 </script>
 <?php if ($iniciarCola): ?>
-<script src="/Reads/public/portadas_cola.js"></script>
 <script>
+// Tras importar: la cola de portadas (portadas_cola.js, cargado desde pwa_head.php) empieza de cero
+try { sessionStorage.removeItem('readsColaVacia'); sessionStorage.removeItem('readsColaRecarga'); } catch (e) {}
+
 // Géneros: se detectan solos en segundo plano tras importar (el usuario no ve nada)
 (async function () {
     try {

@@ -134,3 +134,32 @@ function cmGradienteTema(string $tema): string
 {
     return AvatarHelper::gradienteTema($tema);
 }
+
+function cmTarjetaLista(array $l): string
+{
+    $portadas = '';
+    foreach (array_slice($l['libros'], 0, 8) as $b) {
+        $src = cmPortada($b);
+        $portadas .= '<a href="libro.php?id=' . urlencode((string)$b['libro_id']) . '" title="' . cmH($b['titulo']) . '">'
+                   . ($src !== ''
+                        ? '<img class="cm-mini" src="' . cmH($src) . '" alt="" loading="lazy" onerror="this.remove()">'
+                        : '<span class="cm-mini"></span>')
+                   . '</a>';
+    }
+    $resto = (int)$l['total'] - 8;
+    if ($resto > 0) $portadas .= '<span class="cm-mas">+' . $resto . '</span>';
+
+    $uid  = (int)$l['usuario_id'];
+    $url  = 'usuario.php?id=' . $uid . '#lst-' . (int)$l['id'];
+    $n    = (int)$l['total'];
+
+    return '<li class="cm-grupo">'
+         . cmAvatar($l['autor'], 'sm', $l['avatar'] ?? null)
+         . '<div class="cm-datos">'
+         .   '<span><a class="cm-nombre-inline" href="usuario.php?id=' . $uid . '">' . cmH($l['autor']) . '</a> '
+         .   'compartió <a class="cm-titulo-inline" href="' . cmH($url) . '">' . cmH($l['nombre']) . '</a> '
+         .   '<small>· ' . $n . ($n === 1 ? ' libro' : ' libros') . '</small></span>'
+         .   ($l['descripcion'] !== '' ? '<small>' . cmH($l['descripcion']) . '</small>' : '')
+         .   '<div class="cm-portadas">' . $portadas . '</div>'
+         . '</div></li>';
+}

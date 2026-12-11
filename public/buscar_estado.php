@@ -27,7 +27,7 @@ if (empty($_SESSION['csrf_estado']) || !hash_equals($_SESSION['csrf_estado'], $t
 
 // Solo se permiten estos dos estados desde aquí
 $estado = (string)($_POST['estado'] ?? '');
-if (!in_array($estado, ['leido', 'tbr'], true)) {
+if (!in_array($estado, ['leido', 'tbr', 'lista'], true)) {
     responder(400, ['ok' => false, 'error' => 'Estado no válido.']);
 }
 

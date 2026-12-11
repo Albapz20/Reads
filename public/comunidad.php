@@ -5,6 +5,7 @@ require_once "../src/Database.php";
 require_once "../src/ComunidadService.php";
 require_once "../src/ComunidadVistas.php";
 require_once "../src/helpers.php";
+require_once "../src/ListasPersonalesService.php";
 
 $usuario = Auth::usuario();
 if (!$usuario) {
@@ -24,7 +25,7 @@ $csrf = ComunidadService::token();
 
 $q   = trim((string)($_GET['q'] ?? ''));
 $ver = $_GET['ver'] ?? 'inicio';
-if (!in_array($ver, ['inicio', 'actividad', 'siguiendo', 'seguidores'], true)) $ver = 'inicio';
+if (!in_array($ver, ['inicio', 'actividad', 'listas', 'siguiendo', 'seguidores'], true)) $ver = 'inicio';
 
 $filtro = $_GET['filtro'] ?? 'todo';
 $filtros = ['todo' => 'Todo', 'terminados' => ' Terminados', 'leyendo' => ' Leyendo', 'quieren' => ' Quieren leer'];
@@ -34,6 +35,7 @@ $cont = $com->contadores($yo);
 
 $resultados = ($q !== '') ? $com->buscarUsuarios($yo, $q) : [];
 $leyendo = $grupos = $sugeridos = $lista = [];
+$listasSig = $listasTodas = [];
 
 if ($q === '') {
     if ($ver === 'inicio') {
@@ -42,6 +44,10 @@ if ($q === '') {
         $sugeridos = $com->sugeridos($yo, 5);
     } elseif ($ver === 'actividad') {
         $grupos = $com->actividadAgrupada($yo, 40, $filtro, 300);   // vista completa
+    } elseif ($ver === 'listas') {
+    $listasSvc   = new ListasPersonalesService($db->pdo);
+    $listasSig   = $listasSvc->listasDeLaComunidad($yo, 'siguiendo', 20);
+    $listasTodas = $listasSvc->listasDeLaComunidad($yo, 'todas', 30);  
     } else {
         $lista = $com->listaRelacion($yo, $ver, $yo);
     }
@@ -80,6 +86,7 @@ if ($q === '') {
         <div class="cm-pestanas">
             <a class="bs-chip" style="<?= ($ver === 'inicio' && $q === '') ? 'font-weight:700;' : '' ?>" href="comunidad.php"> Inicio</a>
             <a class="bs-chip" style="<?= $ver === 'actividad' && $q === '' ? 'font-weight:700;' : '' ?>" href="comunidad.php?ver=actividad"> Actividad</a>
+            <a class="bs-chip" style="<?= $ver === 'listas' && $q === '' ? 'font-weight:700;' : '' ?>" href="comunidad.php?ver=listas">Listas</a>
             <a class="bs-chip" style="<?= $ver === 'siguiendo' ? 'font-weight:700;' : '' ?>" href="comunidad.php?ver=siguiendo">Siguiendo (<?= $cont['siguiendo'] ?>)</a>
             <a class="bs-chip" style="<?= $ver === 'seguidores' ? 'font-weight:700;' : '' ?>" href="comunidad.php?ver=seguidores">Seguidores (<?= $cont['seguidores'] ?>)</a>
         </div>
@@ -126,6 +133,27 @@ if ($q === '') {
             <?php endif; ?>
         </section>
 
+    <?php elseif ($ver === 'listas'): ?>
+
+    <section class="bs-card">
+        <h2> Listas de las personas que sigues</h2>
+        <?php if (empty($listasSig)): ?>
+            <p class="cm-vacio">Aún no hay listas compartidas por la gente que sigues.</p>
+        <?php else: ?>
+            <ul class="cm-lista"><?php foreach ($listasSig as $l) echo cmTarjetaLista($l); ?></ul>
+        <?php endif; ?>
+    </section>
+
+    <section class="bs-card">
+        <h2> Descubre listas</h2>
+        <?php if (empty($listasTodas)): ?>
+            <p class="cm-vacio">Todavía nadie ha compartido listas. ¡Sé la primera persona!</p>
+        <?php else: ?>
+            <ul class="cm-lista"><?php foreach ($listasTodas as $l) echo cmTarjetaLista($l); ?></ul>
+        <?php endif; ?>
+    </section>
+
+    
     <?php elseif ($ver !== 'inicio'): ?>
 
         <!-- Siguiendo / Seguidores -->

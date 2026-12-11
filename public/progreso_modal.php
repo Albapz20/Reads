@@ -2,7 +2,7 @@
 $pgCsrf = $_SESSION['csrf_progreso'] ?? '';
 ?>
 <style>
-.pg-overlay { position: fixed; inset: 0; z-index: 10000; display: flex; align-items: center; justify-content: center;
+.pg-overlay { position: fixed; inset: 0; z-index: 1000000; display: flex; align-items: center; justify-content: center;
     padding: 16px; background: rgba(30, 20, 60, .55); backdrop-filter: blur(3px); }
 .pg-overlay[hidden], .pg-overlay [hidden] { display: none !important; }
 
@@ -72,6 +72,17 @@ $pgCsrf = $_SESSION['csrf_progreso'] ?? '';
 .pg-primario { background: var(--pg-acento); color: #fff; }
 .pg-sec { background: transparent; color: inherit; border: 1.5px solid rgba(124, 77, 204, .35); }
 .pg-sec:hover { background: rgba(124, 77, 204, .08); }
+
+/* Nota en este punto */
+.pg-notabox { margin: 0 0 14px; }
+.pg-notabox > label { display: block; font-size: .8rem; font-weight: 700; margin-bottom: 6px; }
+.pg-notabox textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 64px; padding: 10px 12px;
+    font: inherit; font-size: .92rem; border: 1.5px solid rgba(124, 77, 204, .3); border-radius: 12px;
+    background: transparent; color: inherit; }
+.pg-notabox textarea:focus { outline: none; border-color: var(--pg-acento); box-shadow: 0 0 0 3px rgba(124, 77, 204, .15); }
+.pg-notabox .pg-spoiler { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: .85rem; font-weight: 600; cursor: pointer; }
+.pg-notabox .pg-spoiler input { width: auto; margin: 0; }
+.pg-notabox small { display: block; margin-top: 6px; opacity: .7; font-size: .76rem; }
 </style>
 
 <div class="pg-overlay" id="pgModal" hidden>
@@ -121,6 +132,17 @@ $pgCsrf = $_SESSION['csrf_progreso'] ?? '';
                     <span><input type="number" id="pgTotal" min="1" inputmode="numeric" placeholder="Total"></span>
                 </label>
                 <p class="pg-ayuda" id="pgAyudaTotal" hidden></p>
+            </div>
+
+            <!-- Nota en este punto (la verán otros lectores cuando lleguen aquí) -->
+            <div class="pg-notabox">
+                <label for="pgNota"> Nota en este punto (opcional)</label>
+                <textarea id="pgNota" maxlength="600" placeholder="¿Qué te está pareciendo hasta aquí?"></textarea>
+                <label class="pg-spoiler">
+                    <input type="checkbox" id="pgSpoiler">
+                    <span>⚠️ Contiene spoiler</span>
+                </label>
+                <small id="pgNotaPos"></small>
             </div>
 
             <p class="pg-error" id="pgError" hidden></p>
@@ -188,6 +210,10 @@ $pgCsrf = $_SESSION['csrf_progreso'] ?? '';
         if (S.total > 0)              $('pgPagsTexto').textContent = S.leidas + ' de ' + S.total + ' páginas';
         else if (fis && S.leidas > 0) $('pgPagsTexto').textContent = 'Página ' + S.leidas;
         else                          $('pgPagsTexto').textContent = '';
+
+        // Dónde quedará la nota
+        $('pgNotaPos').textContent = 'Los lectores que lleguen a este punto la verán: '
+            + (S.total > 0 ? 'pág. ' + S.leidas + ' · ' : '') + S.pct + '%';
     }
 
     function crearChips() {
@@ -264,6 +290,10 @@ $pgCsrf = $_SESSION['csrf_progreso'] ?? '';
         $('pgCargando').hidden = false;
         $('pgCargando').textContent = '📖 Cargando…';
         mostrarError('');
+
+        // Se limpia la nota para no arrastrar texto de otro libro
+        $('pgNota').value = '';
+        $('pgSpoiler').checked = false;
 
         modal.hidden = false;
         document.body.style.overflow = 'hidden';
@@ -360,6 +390,13 @@ $pgCsrf = $_SESSION['csrf_progreso'] ?? '';
             guardarPref(S.id, S.mode);
         }
 
+        // Nota opcional: viaja tanto al guardar como al terminar
+        const nota = $('pgNota').value.trim();
+        if (nota) {
+            body.set('nota', nota);
+            if ($('pgSpoiler').checked) body.set('spoiler', '1');
+        }
+
         const btnG = $('pgGuardar'), btnT = $('pgTerminar');
         btnG.disabled = btnT.disabled = true;
 
@@ -372,7 +409,7 @@ $pgCsrf = $_SESSION['csrf_progreso'] ?? '';
 
                 if (accion === 'terminar' || S.recargar) { location.reload(); return; }
 
-                btnG.textContent = '✅ Guardado';
+                btnG.textContent = d.nota_guardada ? '✅ Guardado y nota publicada' : '✅ Guardado';
                 setTimeout(() => { btnG.textContent = 'Guardar progreso'; btnG.disabled = btnT.disabled = false; cerrar(); }, 650);
             })
             .catch(() => { mostrarError('No se pudo conectar. Inténtalo de nuevo.'); btnG.disabled = btnT.disabled = false; });

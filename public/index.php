@@ -1,4 +1,6 @@
 <?php
+date_default_timezone_set('Europe/Madrid');
+
 require_once "../src/Auth.php";
 require_once "../src/Database.php";
 require_once "../src/UserService.php";
@@ -25,15 +27,51 @@ $tema = $datos["tema_visual"] ?? "pastel";
 
 $db = new Database();
 
+// Descartar el aviso de un lanzamiento
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['accion'] ?? '') === 'descartar_aviso') {
+    $db->pdo->prepare("UPDATE lanzamientos_deseados SET avisado = 1 WHERE id = ? AND usuario_id = ?")
+            ->execute([(int)($_POST['id_lanzamiento'] ?? 0), $usuario['id']]);
+    header("Location: index.php");
+    exit;
+}
+
+// Descartar la novedad de actualización
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['accion'] ?? '') === 'descartar_novedad') {
+    $db->pdo->prepare("INSERT INTO ajustes_usuario (usuario_id, ultima_novedad_vista)
+                       VALUES (?, ?)
+                       ON DUPLICATE KEY UPDATE ultima_novedad_vista = VALUES(ultima_novedad_vista)")
+            ->execute([$usuario['id'], (int)($_POST['id_novedad'] ?? 0)]);
+    header("Location: index.php");
+    exit;
+}
+
 // Comunidad: lo que están leyendo las personas a las que sigues
 $comunidad     = new ComunidadService($db->pdo);
 $amigosLeyendo = $comunidad->amigosLeyendo((int)$usuario["id"], 10);
 $siguiendoN    = $comunidad->contadores((int)$usuario["id"])['siguiendo'];
 
+// Novedad de actualización pendiente (la más reciente que el usuario aún no ha visto)
+$stmtNov = $db->pdo->prepare("SELECT n.id, n.titulo, n.texto, n.fecha
+                              FROM novedades n
+                              WHERE n.activa = 1
+                                AND n.id > COALESCE((SELECT ultima_novedad_vista FROM ajustes_usuario WHERE usuario_id = ? LIMIT 1), 0)
+                              ORDER BY n.id DESC
+                              LIMIT 1");
+$stmtNov->execute([$usuario["id"]]);
+$novedad = $stmtNov->fetch(PDO::FETCH_ASSOC);
+
 // Año actual para métricas dinámicas
 $year = date("Y");
 $diaDelAno = date("z") + 1; // Días transcurridos en el año actual
 $hoyStr = date('Y-m-d');
+
+// Lanzamientos que ya han salido (hoy o antes) y aún no se han avisado
+$stmtAvisos = $db->pdo->prepare("SELECT id, titulo, autor, portada, fecha_lanzamiento
+                                 FROM lanzamientos_deseados
+                                 WHERE usuario_id = ? AND fecha_lanzamiento <= ? AND avisado = 0
+                                 ORDER BY fecha_lanzamiento DESC");
+$stmtAvisos->execute([$usuario["id"], $hoyStr]);
+$avisosLanz = $stmtAvisos->fetchAll(PDO::FETCH_ASSOC);
 
 // Libros que el usuario está leyendo actualmente
 $sqlMisLecturas = "SELECT l.* 
@@ -108,6 +146,13 @@ $sqlBiblioteca = "SELECT id, libro_id AS id_externo, titulo, autores, portada, d
 $stmt = $db->pdo->prepare($sqlBiblioteca);
 $stmt->execute([$usuario["id"], $year]);
 $librosPreview = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+$ocultarRecientes = false;
+try {
+    $stOc = $db->pdo->prepare("SELECT ocultar_recientes FROM ajustes_usuario WHERE usuario_id = ? LIMIT 1");
+    $stOc->execute([$usuario["id"]]);
+    $ocultarRecientes = (bool)$stOc->fetchColumn();
+} catch (Throwable $e) {}
 
 // Historial de búsqueda
 $sql = "SELECT termino, fecha 
@@ -285,9 +330,32 @@ if (!function_exists('e')) {
     <?php include __DIR__ . '/pwa_head.php'; ?>
     <link rel="stylesheet" href="/Reads/temas/<?= htmlspecialchars($tema) ?>.css?v=<?= @filemtime(__DIR__ . '/../temas/' . $tema . '.css') ?>">
     <link rel="stylesheet" href="/Reads/public/css/styles.css?v=<?= filemtime(__DIR__ . '/css/styles.css') ?>">
+
+    <style>
+        #hm-sugerencias {
+            z-index: 200;
+            max-height: 240px;
+            overflow-x: hidden;
+            background: var(--rd-surface);
+            color: inherit;
+            border-color: var(--rd-border);
+        }
+
+        #hm-sugerencias[hidden] { display: none !important; }
+
+        @media (max-width: 600px) {
+            #hm-sugerencias { max-height: 208px; border-radius: 12px; }
+            #hm-sugerencias .bs-sug { padding: .45rem .7rem; gap: .6rem; }
+            #hm-sugerencias .bs-sug-img { flex-basis: 30px; width: 30px; height: 44px; }
+            #hm-sugerencias .bs-sug-t { font-size: .88rem; }
+            #hm-sugerencias .bs-sug-a { font-size: .74rem; }
+        }
+    </style>
+
     <script src="main.js"></script>
     <title>Inicio - Dashboard Reads</title>
 </head>
+
 
 <body class="page-index">
 
@@ -299,15 +367,18 @@ if (!function_exists('e')) {
         <h1><?= $saludo ?>, <span><?= e($usuario["nombre"]) ?></span></h1>
         <p class="hm-lema">¿Qué libro tienes en mente para hoy?</p>
 
-        <div class="hm-buscador">
-            <form action="buscar.php" method="GET">
-                <input type="text" name="q" placeholder="Título, autor o tema..." autocomplete="off" aria-label="Buscar libros">
-                <button type="submit">Buscar</button>
-            </form>
-            <div id="sugerencias"></div>
-        </div>
+        <form action="buscar.php" method="GET" id="hm-form" autocomplete="off">
+            <input type="text" name="q" id="hm-q" placeholder="Título, autor o tema..." autocomplete="off"
+                   aria-label="Buscar libros" role="combobox" aria-expanded="false"
+                   aria-controls="hm-sugerencias" aria-autocomplete="list">
+            <button type="button" class="js-scan-isbn" aria-label="Escanear ISBN con la cámara" title="Escanear ISBN">📷</button>
+            <button type="submit">Buscar</button>
 
-        <?php if (!empty($busquedasUnicas)): ?>
+            <!-- Sugerencias mientras se escribe -->
+            <div id="hm-sugerencias" class="bs-sugerencias" role="listbox" hidden></div>
+        </form>
+
+        <?php if (!$ocultarRecientes && !empty($busquedasUnicas)): ?>
             <div class="hm-recientes">
                 <span>Recientes:</span>
                 <?php foreach ($busquedasUnicas as $b): ?>
@@ -316,6 +387,45 @@ if (!function_exists('e')) {
             </div>
         <?php endif; ?>
     </header>
+
+    <?php if (!empty($novedad)): ?>
+    <section class="hm-novedad" aria-label="Novedades de la app" role="dialog" aria-modal="true">
+        <div class="hm-novedad-caja">
+            <small> Novedades · <?= date('d/m/Y', strtotime($novedad['fecha'])) ?></small>
+            <h2><?= e($novedad['titulo']) ?></h2>
+            <p><?= nl2br(e($novedad['texto'])) ?></p>
+            <form method="POST">
+                <input type="hidden" name="accion" value="descartar_novedad">
+                <input type="hidden" name="id_novedad" value="<?= (int)$novedad['id'] ?>">
+                <button type="submit" class="hm-btn">Entendido</button>
+            </form>
+        </div>
+    </section>
+    <?php endif; ?>
+
+    <!-- Avisos de lanzamientos que ya han salido -->
+    <?php if (!empty($avisosLanz)): ?>
+        <section class="hm-avisos" aria-label="Lanzamientos">
+            <?php foreach ($avisosLanz as $av):
+                $esHoyAviso = ($av['fecha_lanzamiento'] === $hoyStr);
+            ?>
+                <div class="hm-aviso" role="alert">
+                    <img src="<?= e(!empty($av['portada']) ? $av['portada'] : '/Reads/img/default_cover.jpg') ?>" alt="" onerror="this.style.visibility='hidden'">
+                    <div class="hm-aviso-texto">
+                        <strong>
+                            <?= $esHoyAviso ? '📣 ¡Hoy sale a la venta!' : '📣 Ya está a la venta desde el ' . date('d/m/Y', strtotime($av['fecha_lanzamiento'])) ?>
+                        </strong>
+                        <span><?= e($av['titulo']) ?><?= !empty($av['autor']) ? ' · ' . e($av['autor']) : '' ?></span>
+                    </div>
+                    <form method="POST">
+                        <input type="hidden" name="accion" value="descartar_aviso">
+                        <input type="hidden" name="id_lanzamiento" value="<?= (int)$av['id'] ?>">
+                        <button type="submit" class="hm-btn">Entendido</button>
+                    </form>
+                </div>
+            <?php endforeach; ?>
+        </section>
+    <?php endif; ?>
 
     <div class="hm-grid">
 
@@ -354,7 +464,6 @@ if (!function_exists('e')) {
                                         <?php endif; ?>
                                         <div class="cubierta-generada-card" style="<?= $tienePortada ? 'display:none;' : 'display:flex;' ?>">
                                             <span style="font-size:10px; font-weight:bold; line-height:1.2; max-height:50px; overflow:hidden;"><?= e($miLibro['titulo']) ?></span>
-                                            
                                         </div>
                                     </a>
                                 </div>
@@ -394,38 +503,35 @@ if (!function_exists('e')) {
                 <?php endif; ?>
             </section>
 
-            <!-- Leídos este año -->
-            <section class="hm-bloque" aria-labelledby="t-leidos">
-                <div class="hm-sec-head">
-                    <h2 id="t-leidos">Leídos en <?= $year ?></h2>
-                    <a href="biblioteca.php">Ver todo</a>
-                </div>
+          <!-- Leídos este año -->
+<section class="hm-bloque" aria-labelledby="t-leidos">
+    <div class="hm-sec-head">
+        <h2 id="t-leidos">Leídos en <?= $year ?></h2>
+        <a href="biblioteca.php">Ver todo</a>
+    </div>
 
-                <?php if (empty($librosPreview)): ?>
-                    <p class="hm-vacio">Aún no has marcado libros como leídos este año.</p>
-                <?php else: ?>
-                    <div class="hm-estante">
-                        <?php foreach ($librosPreview as $libro):
-                            $descParam    = !empty($libro['descripcion']) ? '&desc=' . urlencode($libro['descripcion']) : '';
-                            $portadaSrc   = obtenerPortadaValida($libro['portada'] ?? '', (int)$libro['id']);
-                            $tienePortada = !empty($portadaSrc);
-                            $portadaParam = $tienePortada ? '&portada=' . urlencode($portadaSrc) : '';
-                        ?>
-                            <a href="libro.php?id=<?= urlencode($libro['id_externo']) ?><?= $descParam ?><?= $portadaParam ?>"
-                               class="hm-lomo" title="<?= e($libro['titulo']) ?>">
-                                <?php if ($tienePortada): ?>
-                                    <img src="<?= e($portadaSrc) ?>" alt="<?= e($libro['titulo']) ?>"
-                                         onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
-                                <?php endif; ?>
-                                <div class="cubierta-generada-card" style="<?= $tienePortada ? 'display:none;' : 'display:flex;' ?>">
-                                    <span style="font-size:9px; font-weight:bold; line-height:1.1; max-height:40px; overflow:hidden;"><?= e($libro['titulo']) ?></span>
-                                </div>
-                            </a>
-                        <?php endforeach; ?>
+    <?php if (empty($librosPreview)): ?>
+        <p class="hm-vacio">Aún no has marcado libros como leídos este año.</p>
+    <?php else: ?>
+        <div class="hm-estante">
+            <?php foreach ($librosPreview as $libro):
+                $portadaSrc   = obtenerPortadaValida($libro['portada'] ?? '', (int)$libro['id']);
+                $tienePortada = !empty($portadaSrc);
+            ?>
+                <a href="libro.php?id=<?= urlencode($libro['id_externo']) ?>"
+                   class="hm-lomo" title="<?= e($libro['titulo']) ?>">
+                    <?php if ($tienePortada): ?>
+                        <img src="<?= e($portadaSrc) ?>" alt="<?= e($libro['titulo']) ?>"
+                             onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
+                    <?php endif; ?>
+                    <div class="cubierta-generada-card" style="<?= $tienePortada ? 'display:none;' : 'display:flex;' ?>">
+                        <span style="font-size:9px; font-weight:bold; line-height:1.1; max-height:40px; overflow:hidden;"><?= e($libro['titulo']) ?></span>
                     </div>
-                <?php endif; ?>
-            </section>
-
+                </a>
+            <?php endforeach; ?>
+        </div>
+    <?php endif; ?>
+</section>
             <!-- Wrap up -->
             <section class="hm-bloque wu-panel" id="wrapup" aria-labelledby="t-wrap">
                 <div class="wu-head">
@@ -646,9 +752,6 @@ if (!function_exists('e')) {
 <?php include __DIR__ . '/progreso_modal.php'; ?>
 
 <script>
-const input = document.querySelector('input[name="q"]');
-const sugerencias = document.getElementById('sugerencias');
-
 // Utilidad para escapar caracteres HTML y prevenir XSS
 function escapeHtml(texto) {
     return String(texto ?? '').replace(/[&<>"']/g, c => ({
@@ -661,66 +764,165 @@ function generarPortadaSVG(titulo) {
     return `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='160' viewBox='0 0 120 160'><defs><linearGradient id='g' x1='0%' y1='0%' x2='100%' y2='100%'><stop offset='0%' style='stop-color:%231e293b;stop-opacity:1'/><stop offset='100%' style='stop-color:%230f172a;stop-opacity:1'/></linearGradient></defs><rect width='100%' height='100%' fill='url(%23g)' rx='4'/><rect x='3' y='0' width='3' height='100%' fill='%23ffffff' opacity='0.25'/><text x='50%' y='45%' dominant-baseline='middle' text-anchor='middle' font-family='sans-serif' font-size='10' font-weight='bold' fill='%23ffffff'>${t}</text></svg>`;
 }
 
-// Búsqueda con sugerencias en tiempo real (con un pequeño retardo para no saturar la API)
-if (input && sugerencias) {
-    let temporizador = null;
+//  Sugerencias al escribir (usa api_sugerencias.php, igual que buscar.php) 
+(function iniciarSugerencias() {
+    const input = document.getElementById('hm-q');
+    const caja  = document.getElementById('hm-sugerencias');
+    if (!input || !caja) return;
 
-    input.addEventListener('input', () => {
+    const MIN_CARACTERES = 3;
+    const ESPERA_MS = 350;
+    const maxItems = () => window.matchMedia('(max-width: 600px)').matches ? 4 : 6;
+    const cache = new Map();
+    let temporizador = null;
+    let controlador = null;
+    let activo = -1;
+
+    function cerrar() {
+        caja.hidden = true;
+        caja.innerHTML = '';
+        input.setAttribute('aria-expanded', 'false');
+        activo = -1;
+    }
+
+    function marcar(i) {
+        const items = caja.querySelectorAll('.bs-sug');
+        items.forEach((el, n) => {
+            el.classList.toggle('activa', n === i);
+            el.setAttribute('aria-selected', n === i ? 'true' : 'false');
+        });
+        if (items[i]) items[i].scrollIntoView({ block: 'nearest' });
+        activo = i;
+    }
+
+    function pintar(libros) {
+        libros = libros.slice(0, maxItems());
+        if (!libros.length) { cerrar(); return; }
+        caja.innerHTML = libros.map(l => `
+            <a class="bs-sug" role="option" aria-selected="false" href="libro.php?id=${encodeURIComponent(l.id)}">
+                <span class="bs-sug-img">${l.portada ? `<img src="${escapeHtml(l.portada)}" alt="" loading="lazy" onerror="this.remove()">` : ''}</span>
+                <span class="bs-sug-txt">
+                    <span class="bs-sug-t">${escapeHtml(l.titulo)}</span>
+                    <span class="bs-sug-a">${escapeHtml(l.autor || '')}</span>
+                </span>
+            </a>`).join('');
+        caja.hidden = false;
+        input.setAttribute('aria-expanded', 'true');
+        activo = -1;
+    }
+
+    async function pedir(q) {
+        const clave = q.toLowerCase();
+        if (cache.has(clave)) { pintar(cache.get(clave)); return; }
+
+        if (controlador) controlador.abort();
+        controlador = new AbortController();
+
+        try {
+            const r = await fetch('api_sugerencias.php?q=' + encodeURIComponent(q), {
+                signal: controlador.signal,
+                credentials: 'same-origin'
+            });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            const j = await r.json();
+            const libros = j.libros || [];
+            cache.set(clave, libros);
+            // Solo pintar si el texto no ha cambiado mientras llegaba la respuesta
+            if (input.value.trim().toLowerCase() === clave) pintar(libros);
+        } catch (err) {
+            if (err.name !== 'AbortError') cerrar();
+        }
+    }
+
+    input.addEventListener('input', function () {
         clearTimeout(temporizador);
-        const texto = input.value.trim();
-        if (texto.length < 2) {
-            sugerencias.style.display = "none";
+        const q = input.value.trim();
+        if (q.length < MIN_CARACTERES) {
+            if (controlador) controlador.abort();
+            cerrar();
             return;
         }
-
-        temporizador = setTimeout(async () => {
-            try {
-                const res = await fetch(`https://openlibrary.org/search.json?q=${encodeURIComponent(texto)}&limit=5`);
-                const data = await res.json();
-
-                // Si el usuario siguió escribiendo mientras llegaba la respuesta, la descartamos
-                if (input.value.trim() !== texto) return;
-
-                sugerencias.innerHTML = "";
-                sugerencias.style.display = "block";
-
-                if (!data.docs || data.docs.length === 0) {
-                    sugerencias.innerHTML = "<div style='padding:12px; opacity:.7;'>Sin resultados</div>";
-                    return;
-                }
-
-                data.docs.forEach(item => {
-                    const titulo = item.title || "Sin título";
-                    const autor = item.author_name ? item.author_name[0] : "Autor desconocido";
-
-                    const div = document.createElement("div");
-                    div.innerHTML = `<strong>${escapeHtml(titulo)}</strong><br><small style="opacity:.7;">${escapeHtml(autor)}</small>`;
-                    div.onclick = () => {
-                        input.value = titulo;
-                        sugerencias.style.display = "none";
-                        input.form.submit();
-                    };
-                    sugerencias.appendChild(div);
-                });
-            } catch (err) {
-                sugerencias.style.display = "none";
-            }
-        }, 250);
+        temporizador = setTimeout(() => pedir(q), ESPERA_MS);
     });
 
-    document.addEventListener('click', (e) => {
-        if (!input.contains(e.target) && !sugerencias.contains(e.target)) {
-            sugerencias.style.display = "none";
-        }
+    input.addEventListener('keydown', function (e) {
+        const items = caja.querySelectorAll('.bs-sug');
+        if (caja.hidden || !items.length) return;
+
+        if (e.key === 'ArrowDown') { e.preventDefault(); marcar((activo + 1) % items.length); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); marcar((activo - 1 + items.length) % items.length); }
+        else if (e.key === 'Enter' && activo >= 0) { e.preventDefault(); items[activo].click(); }
+        else if (e.key === 'Escape') cerrar();
     });
+
+    // Cerrar al tocar fuera del buscador
+    document.addEventListener('click', function (e) {
+        if (!e.target.closest('#hm-form')) cerrar();
+    });
+
+    // Volver a mostrar las sugerencias al enfocar si ya hay texto cacheado
+    input.addEventListener('focus', function () {
+        const q = input.value.trim().toLowerCase();
+        if (cache.has(q)) pintar(cache.get(q));
+    });
+
+    // Si se vuelve atrás con el botón del navegador, no dejar la caja abierta
+    window.addEventListener('pageshow', cerrar);
+})();
+
+//  Detección de "mismo libro" (otras ediciones), igual que en el servidor 
+const STOP_TIT = new Set(['el','la','los','las','un','una','unos','unas','de','del','al','y','e','en','o','u',
+    'the','a','an','of','and','le','les','il','lo','l','der','die','das','et','da','do','dos','os','as']);
+
+function limpiarTxt(s) {
+    return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function sinStopTxt(s) {
+    const w = s.split(' ').filter(x => x && !STOP_TIT.has(x));
+    return w.length ? w.join(' ') : s;
+}
+function sigsTitulo(t) {
+    t = String(t || '').replace(/\s*[\(\[\{][^\)\]\}]*[\)\]\}]\s*/g, ' ');
+    const base = t.split(/\s*[:\u2013\u2014]\s*|\s+-\s+/)[0];
+    return { f: sinStopTxt(limpiarTxt(t)), b: sinStopTxt(limpiarTxt(base)) };
+}
+function claveAutorJs(n) {
+    const t = limpiarTxt(n).split(' ').filter(w => w.length > 1);
+    return t.length >= 2 ? t[0] + ' ' + t[t.length - 1] : t.join(' ');
+}
+function numerosTxt(s) { return (s.match(/\d+/g) || []).join(','); }
+function dice(a, b) {
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return 0;
+    const bg = s => { const m = new Map(); for (let i = 0; i < s.length - 1; i++) { const k = s.slice(i, i + 2); m.set(k, (m.get(k) || 0) + 1); } return m; };
+    const A = bg(a), B = bg(b);
+    let inter = 0;
+    A.forEach((v, k) => { if (B.has(k)) inter += Math.min(v, B.get(k)); });
+    return (2 * inter) / ((a.length - 1) + (b.length - 1));
+}
+function esRepetidoJs(titulo, autor, excluir) {
+    const s = sigsTitulo(titulo);
+    if (!s.f) return true;
+    const ca = (autor && autor !== 'Autor desconocido') ? claveAutorJs(autor) : '';
+    for (const e of excluir) {
+        const ambos = ca && e.a && e.a.length;
+        if (ambos && !e.a.includes(ca)) continue;      // autores distintos => libros distintos
+        if (s.f === e.f) return true;
+        if (!ambos) continue;
+        if (s.f === e.b || s.b === e.f) return true;   
+        if (numerosTxt(s.f) === numerosTxt(e.f) && dice(s.f, e.f) >= 0.8) return true;
+    }
+    return false;
 }
 
-    // Plan B: si el servidor no encuentra nada, busca el propio navegador en Open Library
+// Plan B de recomendaciones: si el servidor no encuentra nada, busca el propio navegador en Open Library
 async function recomendarDesdeNavegador(data) {
     const base = data.baseInfo || [];
     const idioma = data.idiomaOl || '';
     const titulosBase = new Set(base.map(b => (b.titulo || '').toLowerCase()));
     const vistos = new Set(titulosBase);
+    const excluir = (data.excluir || []).slice();   // todo lo que el usuario ya tiene, en cualquier edición
     const urls = [];
 
     base.forEach(b => {
@@ -745,7 +947,11 @@ async function recomendarDesdeNavegador(data) {
             if (!d || !d.title || !d.cover_i) continue;
             const clave = d.title.toLowerCase();
             if (vistos.has(clave)) continue;
+            const autor0 = (d.author_name && d.author_name[0]) || '';
+            if (esRepetidoJs(d.title, autor0, excluir)) continue;
             vistos.add(clave);
+            const sg = sigsTitulo(d.title);
+            excluir.push({ f: sg.f, b: sg.b, a: autor0 ? [claveAutorJs(autor0)] : [] });
             const autor = (d.author_name && d.author_name[0]) || 'Autor desconocido';
             salida.push({
                 titulo: d.title,
@@ -758,7 +964,7 @@ async function recomendarDesdeNavegador(data) {
     }
     return salida;
 }
-    
+
 // Cargar recomendaciones basadas en lecturas recientes
 async function cargarRecomendaciones() {
     const contenedorRec = document.getElementById('carrusel-recomendados');
@@ -772,9 +978,9 @@ async function cargarRecomendaciones() {
         const data = await res.json();
         const base = data.basadoEn || [];
         let libros = data.libros || [];
-if (libros.length === 0 && (data.baseInfo || []).length > 0) {
-    libros = await recomendarDesdeNavegador(data);
-}
+        if (libros.length === 0 && (data.baseInfo || []).length > 0) {
+            libros = await recomendarDesdeNavegador(data);
+        }
 
         if (subtituloRec) {
             if (base.length === 0) {
@@ -842,7 +1048,7 @@ document.addEventListener('DOMContentLoaded', () => {
     iniciarWrapUp();
 });
 </script>
-
 <script src="/Reads/public/portadas_cola.js" defer></script>
+<script src="/Reads/public/scanner_isbn.js?v=<?= @filemtime(__DIR__ . '/scanner_isbn.js') ?>" defer></script>
 </body>
 </html>

@@ -50,7 +50,7 @@ class AvatarHelper
             'sunset'      => ['#ff7e5f', '#feb47b'],
             'lavanda'     => ['#8b67d6', '#cbb8f3'],
             'coffee'      => ['#6f4e37', '#b8906b'],
-            'dracula'     => ['#6272a4', '#bd93f9'],
+           'dracula' =>  ['#8b1220', '#ff4d5e'],
         ];
         [$a, $b] = $mapa[strtolower($tema)] ?? $mapa['pastel'];
         return "linear-gradient(120deg, $a, $b)";
